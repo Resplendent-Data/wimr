@@ -2,10 +2,10 @@ use crate::{
     model::{History, Process, Reading, Sample, Usage, aggregate},
     sampler::{Machine, Sampler},
 };
-use rune::{Key, KeyEvent, Pixels, TextEdit, Tx, Waker};
+use rune::{Key, KeyEvent, TextEdit, Tx, Waker};
+#[cfg(target_os = "macos")]
+use std::{cell::RefCell, collections::HashMap};
 use std::{
-    cell::RefCell,
-    collections::HashMap,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -117,7 +117,8 @@ pub struct State {
     pub stack: Vec<Scope>,
     pub rows: Vec<Row>,
     pub max_mb: f32,
-    pub icons: RefCell<HashMap<String, Option<Pixels>>>,
+    #[cfg(target_os = "macos")]
+    pub icons: RefCell<HashMap<String, Option<rune::Pixels>>>,
 }
 
 impl State {
@@ -137,6 +138,7 @@ impl State {
             stack: vec![],
             rows: vec![],
             max_mb: 0.,
+            #[cfg(target_os = "macos")]
             icons: RefCell::default(),
         }
     }

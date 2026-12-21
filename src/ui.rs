@@ -1,12 +1,12 @@
 use crate::{
     charts::{self, Series},
-    sampler::{self, clock},
+    sampler::clock,
     state::{Metric, Row, Scope, Sort, State},
     tactile::{Skin, button, inset, rgb},
 };
 use rune::{
-    ChromeInsets, Color, Cursor, Cx, El, Family, GrowthSpec, LineCap, ScrollSpec, Shape, TextStyle,
-    Tx, canvas, col, el, row, text, text_input,
+    ChromeInsets, Color, Cursor, Cx, El, GrowthSpec, LineCap, ScrollSpec, Shape, TextStyle, Tx,
+    canvas, col, el, row, text, text_input,
 };
 
 pub const TITLE_HEIGHT: f32 = 58.;
@@ -25,6 +25,7 @@ const CPU: &str =
 const MEMORY: &str =
     "M2 6H22V16H2ZM5 16V19M9 16V19M15 16V19M19 16V19M6 10V12M10 10V12M14 10V12M18 10V12";
 const GPU: &str = "M12 2L22 7.5L12 13L2 7.5ZM2 12L12 17.5L22 12M2 16.5L12 22L22 16.5";
+#[cfg(target_os = "macos")]
 const TERMINAL: &str =
     "M5 3H19Q22 3 22 6V18Q22 21 19 21H5Q2 21 2 18V6Q2 3 5 3ZM7 8L11 12L7 16M13 16H17";
 const UP: &str = "M12 20V4M5 11L12 4L19 11";
@@ -65,9 +66,10 @@ fn label(t: impl AsRef<str>, size: f32, weight: f32, color: Color) -> El {
 }
 
 fn heading(title: &str, size: f32, color: Color) -> El {
-    text(title)
-        .font(TextStyle::new(size, 700.).family(Family::Named("Avenir Next")))
-        .color(color)
+    let style = TextStyle::new(size, 700.);
+    #[cfg(target_os = "macos")]
+    let style = style.family(rune::Family::Named("Avenir Next"));
+    text(title).font(style).color(color)
 }
 fn space() -> El {
     el().grow(1.)
@@ -88,6 +90,29 @@ fn gb(mb: f32) -> String {
 fn pct(value: Option<f32>) -> String {
     value.map_or_else(|| "—".into(), |v| format!("{v:.1}%"))
 }
+#[cfg(target_os = "linux")]
+fn app_icon(_: &State, scope: &Scope, t: Skin) -> El {
+    let initial = scope
+        .name()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('?');
+    let tint = t.series(Metric::ALL[initial as usize % 3]);
+    el().size(25., 25.).center().child(
+        el().size(22., 22.)
+            .center()
+            .radius(6.)
+            .fill(tint.alpha(0.16))
+            .border(1., tint.alpha(0.3))
+            .child(heading(
+                &initial.to_ascii_uppercase().to_string(),
+                12.,
+                t.ink,
+            )),
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn app_icon(s: &State, scope: &Scope, t: Skin) -> El {
     if let Some(path) = scope.process.bundle.as_deref() {
         let mut cache = s.icons.borrow_mut();
@@ -95,7 +120,7 @@ fn app_icon(s: &State, scope: &Scope, t: Skin) -> El {
             cache.clear();
         }
         if !cache.contains_key(path) {
-            cache.insert(path.to_owned(), sampler::icon(path));
+            cache.insert(path.to_owned(), crate::sampler::icon(path));
         }
         if let Some(Some(pixels)) = cache.get(path) {
             return el().size(25., 25.).pixels(pixels);
@@ -250,14 +275,32 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
         ]
     } else {
         match metric {
+            #[cfg(target_os = "macos")]
             Metric::Memory => [
-                ("Wired", gb(system.wired)),
-                ("Compressed", gb(system.compressed)),
+                ("Wired", gb(system.details.wired)),
+                ("Compressed", gb(system.details.compressed)),
+            ],
+            #[cfg(target_os = "linux")]
+            Metric::Memory => [
+                ("Available", gb(system.details.available)),
+                ("Cached", gb(system.details.cached)),
             ],
             Metric::Cpu => [("User", pct(system.user)), ("System", pct(system.system))],
+            #[cfg(target_os = "macos")]
             Metric::Gpu => [
-                ("Renderer", pct(system.renderer)),
-                ("Tiler", pct(system.tiler)),
+                ("Renderer", pct(system.details.renderer)),
+                ("Tiler", pct(system.details.tiler)),
+            ],
+            #[cfg(target_os = "linux")]
+            Metric::Gpu => [
+                (
+                    "VRAM used",
+                    system.details.vram_used.map_or("—".into(), memory),
+                ),
+                (
+                    "VRAM total",
+                    system.details.vram_total.map_or("—".into(), memory),
+                ),
             ],
         }
     };
@@ -286,9 +329,13 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
         let extra = match metric {
             Metric::Memory => format!("{:.0} GB total", s.machine.memory_mb / 1024.),
             Metric::Cpu => format!("{} cores", s.machine.cores),
+            #[cfg(target_os = "macos")]
             Metric::Gpu => system
+                .details
                 .gpu_cores
                 .map_or_else(String::new, |n| format!("{n} cores")),
+            #[cfg(target_os = "linux")]
+            Metric::Gpu => system.details.gpu_source.unwrap_or("Unavailable").into(),
         };
         heading = heading.child(label(extra, 11.5, 500., glass_dim));
     }
@@ -365,7 +412,16 @@ fn search(s: &State, t: Skin) -> El {
     field = if s.search.text.is_empty() {
         field.child(
             t.key(el().h(19.).px(5.).radius(5.).center(), false, 1.)
-                .child(t.engraved(label("⌘F", 11., 550., t.dim))),
+                .child(t.engraved(label(
+                    if cfg!(target_os = "linux") {
+                        "Ctrl F"
+                    } else {
+                        "⌘F"
+                    },
+                    11.,
+                    550.,
+                    t.dim,
+                ))),
         )
     } else {
         field.child(
@@ -470,7 +526,11 @@ fn header(s: &State, columns: Columns, t: Skin) -> El {
             "Memory",
             Sort::Usage(Metric::Memory),
             columns.ram,
-            "Physical footprint. ~ marks a total that includes resident memory (RSS) for restricted processes.",
+            if cfg!(target_os = "linux") {
+                "Resident memory (RSS). Shared pages can count toward multiple processes."
+            } else {
+                "Physical footprint. ~ marks a total that includes resident memory (RSS) for restricted processes."
+            },
         ),
         (
             "RAM Δ",
@@ -710,11 +770,25 @@ fn timeline(s: &State, t: Skin) -> El {
 
 fn footer(s: &State, t: Skin, width: f32) -> El {
     let sample = s.current().unwrap();
-    let (pressure, tint) = match sample.system.pressure {
+    #[cfg(target_os = "macos")]
+    let (pressure, tint) = match sample.system.details.pressure {
         Some(1) => ("Normal", t.series(Metric::Gpu)),
         Some(2) => ("Elevated", t.gold),
         Some(4) => ("Critical", rgb(0xe0457b)),
         _ => ("Unknown", t.hint),
+    };
+    #[cfg(target_os = "macos")]
+    let status_label = format!("Memory pressure: {pressure}");
+    #[cfg(target_os = "linux")]
+    let (status_label, tint) = match sample.system.details.stall {
+        Some(stall) => (
+            format!("RAM stalls (10s): {stall:.2}%"),
+            t.series(Metric::Gpu),
+        ),
+        None => (
+            format!("Available: {}", gb(sample.system.details.available)),
+            t.hint,
+        ),
     };
     let mut status = row()
         .h(44.)
@@ -722,12 +796,7 @@ fn footer(s: &State, t: Skin, width: f32) -> El {
         .gap(9.)
         .px(SIDE + 2.)
         .child(el().size(3., 12.).radius(2.).fill(tint))
-        .child(t.engraved(label(
-            format!("Memory pressure: {pressure}"),
-            11.5,
-            530.,
-            t.dim,
-        )))
+        .child(t.engraved(label(status_label, 11.5, 530., t.dim)))
         .child(t.divider())
         .child(t.engraved(label(
             format!("Swap: {}", sample.system.swap.map_or("—".into(), gb)),
@@ -744,7 +813,7 @@ fn footer(s: &State, t: Skin, width: f32) -> El {
         status = status.child(timeline(s, t));
     }
     let help = format!(
-        "{} processes sampled, {} unavailable. ~ indicates RSS for restricted processes.",
+        "{} processes sampled, {} unavailable.",
         sample.readings.len(),
         sample.inaccessible
     );

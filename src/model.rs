@@ -64,15 +64,32 @@ pub fn aggregate(readings: &[Reading]) -> Usage {
 #[derive(Debug, Default)]
 pub struct System {
     pub usage: Usage,
-    pub gpu_cores: Option<i32>,
     pub user: Option<f32>,
     pub system: Option<f32>,
+    pub swap: Option<f32>,
+    pub details: PlatformStats,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Default)]
+pub struct PlatformStats {
+    pub gpu_cores: Option<i32>,
     pub renderer: Option<f32>,
     pub tiler: Option<f32>,
     pub wired: f32,
     pub compressed: f32,
-    pub swap: Option<f32>,
     pub pressure: Option<i32>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
+pub struct PlatformStats {
+    pub available: f32,
+    pub cached: f32,
+    pub stall: Option<f32>,
+    pub gpu_source: Option<&'static str>,
+    pub vram_used: Option<f32>,
+    pub vram_total: Option<f32>,
 }
 
 #[derive(Debug, Default)]

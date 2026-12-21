@@ -1,17 +1,22 @@
 # WIMR · Where Is My RAM?
 
-WIMR (pronounced *Wimmer*) is a native macOS resource monitor. Drag back to a spike in memory, CPU or GPU usage and see which apps and processes were active at that moment.
+WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**. Drag back to a spike in memory, CPU or GPU usage and see which apps and processes were active at that moment.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark.png">
   <img src="docs/screenshots/light.png" alt="WIMR showing one minute of memory, CPU and GPU history above a list of apps sorted by memory use">
 </picture>
 
-[Light mode](docs/screenshots/light.png) · [Dark mode](docs/screenshots/dark.png) · [Process history](docs/screenshots/history.png) · All screenshots use sample data.
+[macOS light](docs/screenshots/light.png) · [macOS dark](docs/screenshots/dark.png) · [Linux](docs/screenshots/linux.png) · [Process history](docs/screenshots/history.png) · All screenshots use sample data.
 
 ## Build and run
 
-On a Mac with [Rust stable](https://rustup.rs/) and Xcode Command Line Tools:
+Install [Rust stable](https://rustup.rs/) and the tools for your platform:
+
+- **macOS:** Xcode Command Line Tools.
+- **Linux:** GCC or Clang, Make, Git, system fonts and a Wayland or X11 desktop. On Debian/Ubuntu, install `build-essential git libxkbcommon-dev libwayland-dev libxcb1 libx11-6 libfontconfig1 fonts-dejavu-core` if needed.
+
+Then run:
 
 ```sh
 git clone https://github.com/Resplendent-Data/wimr.git
@@ -19,13 +24,15 @@ cd wimr
 make run
 ```
 
-`make run` builds, ad-hoc signs and opens `dist/WIMR.app`. Use `make app` to build without launching. The first build downloads dependencies. WIMR is read-only and runs without administrator access.
+`make run` builds and opens `dist/wimr` on Linux or the ad-hoc signed `dist/WIMR.app` on macOS. Use `make app` to build without launching. The first build downloads dependencies. WIMR is read-only and runs without administrator access.
+
+On Linux, `make install` installs the executable, desktop launcher and icon under `~/.local`. Make sure `~/.local/bin` is on your desktop session's `PATH`. Packagers can set `PREFIX` and `DESTDIR`.
 
 ## Find what's growing
 
 1. Pick **1m**, **5m**, **15m** or **1h**. Sort by **RAM Δ** to find the apps that gained the most memory since the first visible reading. **New** means there was no baseline for that row.
 2. Drag a chart or the bottom timeline to move all three readouts and the process list together. Use **←** and **→** to step through samples.
-3. Click an app to see its processes, then a process to isolate its history. **⌘F** searches by name or PID.
+3. Click an app to see its processes, then a process to isolate its history. Search by name or PID with **⌘F** on macOS or **Ctrl+F** on Linux.
 
 ![WIMR paused at a CPU and GPU spike, with browser processes sorted by memory growth](docs/screenshots/history.png)
 
@@ -37,15 +44,26 @@ Sampling continues once per second while paused. History stays in memory for the
 
 ## Reading the counters
 
-- **Grouping:** **Grouped** combines processes by outer `.app` bundle, falling back to executable name. **By PID** lists them individually.
-- **Memory:** The system estimate combines non-purgeable internal pages, wired pages and compressed storage. Rows use physical footprint. For restricted processes WIMR calls `/bin/ps` with just those PIDs; `~` marks totals that include resident memory (RSS). Shared memory and kernel accounting mean rows may not add up to system use. Sizes use powers of 1024.
+- **Grouping:** **Grouped** combines processes by executable name on Linux, or by outer `.app` bundle on macOS with executable name as a fallback. **By PID** lists them individually.
+- **Memory:** Sizes use powers of 1024. Shared memory and kernel accounting mean rows may not add up to system use.
 - **CPU:** The top-level percentage covers all cores. In the table and app details, 100% means one fully busy core. Rates need two samples.
-- **GPU:** Device, renderer and tiler utilization come from the first IOKit `IOAccelerator`. Rows show elapsed GPU time reported by each client's `AppUsage` counters per sampling interval. Clients can overlap and driver support varies; these percentages can exceed 100% and do not partition device utilization. `—` means no reading was available. Groups sum available counters.
+- **GPU:** Driver support varies. `—` means no reading was available. Groups sum available counters. Work can overlap, so process percentages can exceed 100% and do not partition device utilization.
 - **History:** Graphs scale independently. App averages are time-weighted across continuous readings. Gaps indicate missing data. Hover the PID count for the number of unavailable processes.
+
+### Linux
+
+- WIMR reads `/proc/stat`, `/proc/meminfo` and individual process stats. Used RAM is `MemTotal − MemAvailable`. Process rows show resident memory (RSS), which can count the same shared pages multiple times. The footer shows the 10-second average of time when at least one task stalled on memory, or available RAM if the kernel lacks pressure statistics.
+- The GPU panel uses the first DRM card exposing `gpu_busy_percent`, or the first NVIDIA GPU through the installed NVML driver library. VRAM appears when the driver reports it.
+- Process GPU usage comes from accessible [DRM client engine times](https://docs.kernel.org/gpu/drm-usage-stats.html) in `/proc/<pid>/fdinfo`. Newly opened handles can take a few seconds to appear. When device utilization is unavailable, **DRM estimate** shows the busiest engine's observed utilization across visible clients. Permissions and driver support can limit coverage even when the system GPU reading works.
+
+### macOS
+
+- The system memory estimate combines non-purgeable internal pages, wired pages and compressed storage. Rows use physical footprint. For restricted processes WIMR calls `/bin/ps` with just those PIDs; `~` marks totals that include RSS.
+- Device, renderer and tiler utilization come from the first IOKit `IOAccelerator`. Rows show elapsed GPU time from each client's `AppUsage` counters per sampling interval.
 
 ## Development
 
-Rust handles sampling, history and the interface. [Rune](https://github.com/anomalyco/rune) provides the native window and CPU renderer. A small Objective-C bridge reads IOKit counters and loads app icons.
+Rust handles sampling, history and the interface. [Rune](https://github.com/anomalyco/rune) provides the native window and CPU renderer. Only macOS builds use the Objective-C bridge for IOKit counters and app icons. Linux uses process initials.
 
 - `make test` runs formatting checks, Clippy and the tests, including a live counter check.
-- `make screenshots` renders the README images at 2× using Rune's `tooling` feature. The scenes use fixed readings and load app icons from macOS. Icons may differ depending on what is installed.
+- `make screenshots` renders the current platform's README images at 2× using Rune's `tooling` feature and fixed readings.

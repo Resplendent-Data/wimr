@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=WIMR
+GenericName=System Monitor
+Comment=Where Is My RAM? Inspect memory, CPU and GPU history by process
+Exec=wimr
+Icon=app.wimr.monitor
+Terminal=false
+Categories=System;Monitor;
+Keywords=memory;RAM;CPU;GPU;processes;

@@ -1,15 +1,19 @@
 //! Fixed, synthetic readings for Rune's screenshot scenes. No live sampling.
 use super::{Machine, Process, Reading, Sort, State, Usage};
-use crate::model::{Sample, System};
+use crate::model::{PlatformStats, Sample, System};
 use std::sync::Arc;
 
 pub fn overview(s: &mut State) {
     s.machine = Machine {
+        #[cfg(target_os = "macos")]
         chip: "Apple M4 Pro".into(),
-        cores: 14,
+        #[cfg(target_os = "linux")]
+        chip: "AMD Ryzen 9 7900X".into(),
+        cores: if cfg!(target_os = "linux") { 24 } else { 14 },
         memory_mb: 48. * 1024.,
     };
     // AppKit resolves the icons from the same bundle paths as in the live view.
+    #[cfg(target_os = "macos")]
     let apps = [
         ("/Applications/Google Chrome", 9, 5100., 63., 15.),
         ("/Applications/Xcode", 5, 3600., 175., 2.),
@@ -22,10 +26,24 @@ pub fn overview(s: &mut State) {
         ("/System/Applications/Notes", 1, 350., 1., 0.),
         ("/System/Applications/Utilities/Terminal", 1, 240., 3., 0.),
     ];
+    #[cfg(target_os = "linux")]
+    let apps = [
+        ("firefox", 9, 5100., 63., 15.),
+        ("rustc", 5, 3600., 175., 2.),
+        ("blender", 1, 2180., 22., 11.),
+        ("code", 1, 1560., 8., 7.),
+        ("thunderbird", 1, 980., 3., 0.),
+        ("vlc", 1, 730., 5., 1.),
+        ("gnome-shell", 1, 560., 1., 0.),
+        ("nautilus", 1, 430., 2., 0.),
+        ("obs", 1, 350., 1., 0.),
+        ("kitty", 1, 240., 3., 0.),
+    ];
     let mut processes = Vec::new();
     for (i, (bundle, count, mb, cpu, gpu)) in apps.into_iter().enumerate() {
         let app = bundle.rsplit('/').next().unwrap();
         for j in 0..count {
+            #[cfg(target_os = "macos")]
             let name = match (app, j) {
                 (_, 0) => app.to_owned(),
                 ("Google Chrome", 1) => "Google Chrome Helper (GPU)".into(),
@@ -34,9 +52,12 @@ pub fn overview(s: &mut State) {
                 _ => "SourceKitService".into(),
             };
             let pid = 2130 + i as i32 * 127 + j * 13;
+            #[cfg(target_os = "macos")]
             let p = Process::new(pid, 1, name, &format!("{bundle}.app/Contents/MacOS/{app}"));
+            #[cfg(target_os = "linux")]
+            let p = Process::new(pid, 1, app.into(), "");
             let weight = (count - j) as f32 * 2. / (count * (count + 1)) as f32;
-            let growing = app == "Google Chrome" && j == 3;
+            let growing = i == 0 && j == 3;
             processes.push((Arc::new(p), weight, mb, cpu, gpu, growing));
         }
     }
@@ -70,23 +91,36 @@ pub fn overview(s: &mut State) {
         let jitter = 2. * (t * 1.8).sin() + 1.1 * (t * 3.2).cos();
         let cpu = 25. + 24. * build + 18. * burst + 4. * (t / 3.).sin() + jitter;
         let gpu = 32. + 46. * burst + 19. * pulse(23., 5.) + 8. * (t / 2.5).sin() + jitter;
+        let mb = 25700. + 22. * t + 540. * build + 380. * burst + 43. * jitter;
         feed.history.push(Sample {
             time: (10 * 3600 + 40 * 60 + second) * 1000,
             system: System {
                 usage: Usage {
-                    mb: 25700. + 22. * t + 540. * build + 380. * burst + 43. * jitter,
+                    mb,
                     cpu: Some(cpu),
                     gpu: Some(gpu),
                 },
-                gpu_cores: Some(20),
                 user: Some(cpu * 0.8),
                 system: Some(cpu * 0.2),
-                renderer: Some(gpu * 0.92),
-                tiler: Some(gpu * 0.21),
-                wired: 4750.,
-                compressed: 2130.,
                 swap: Some(0.),
-                pressure: Some(1),
+                #[cfg(target_os = "macos")]
+                details: PlatformStats {
+                    gpu_cores: Some(20),
+                    renderer: Some(gpu * 0.92),
+                    tiler: Some(gpu * 0.21),
+                    wired: 4750.,
+                    compressed: 2130.,
+                    pressure: Some(1),
+                },
+                #[cfg(target_os = "linux")]
+                details: PlatformStats {
+                    available: s.machine.memory_mb - mb,
+                    cached: 8150.,
+                    stall: Some(0.),
+                    gpu_source: Some("DRM"),
+                    vram_used: Some(4300.),
+                    vram_total: Some(8192.),
+                },
             },
             readings,
             inaccessible: 0,
