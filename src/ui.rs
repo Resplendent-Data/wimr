@@ -135,7 +135,7 @@ fn app_icon(s: &State, scope: &Scope, t: Skin) -> El {
     )
 }
 
-fn titlebar(s: &State, insets: ChromeInsets, width: f32, t: Skin) -> El {
+fn titlebar(s: &State, insets: ChromeInsets, t: Skin) -> El {
     let mut title = row()
         .key("titlebar")
         .h(TITLE_HEIGHT)
@@ -176,14 +176,7 @@ fn titlebar(s: &State, insets: ChromeInsets, width: f32, t: Skin) -> El {
     } else {
         title = title
             .child(logo(t).key("logo"))
-            .child(t.engraved(heading("WIMR", 18., t.ink)).key("title"));
-        if width >= 880. {
-            title = title.child(t.divider().key("separator")).child(
-                t.engraved(label("Where Is My RAM?", 12.5, 500., t.dim))
-                    .key("subtitle"),
-            );
-        }
-        title = title.child(space().key("spacer"));
+            .child(space().key("spacer"));
     }
     let mut ranges = t.tabs("ranges");
     for (seconds, name) in [(60, "1m"), (300, "5m"), (900, "15m"), (3600, "1h")] {
@@ -851,7 +844,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .fill(t.frame),
         )
-        .child(titlebar(s, cx.chrome_insets(), width, t));
+        .child(titlebar(s, cx.chrome_insets(), t));
     if s.current().is_none() {
         return root.child(el().key("loading").grow(1.).center().child(label(
             s.error.unwrap_or("Reading system counters…"),
