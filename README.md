@@ -14,7 +14,7 @@ WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**.
 Install [Rust stable](https://rustup.rs/) and the tools for your platform:
 
 - **macOS:** Xcode Command Line Tools.
-- **Linux:** GCC or Clang, Make, Git, system fonts and a Wayland or X11 desktop. On Debian/Ubuntu, install `build-essential git libxkbcommon-dev libwayland-dev libxcb1 libx11-6 libfontconfig1 fonts-dejavu-core` if needed.
+- **Linux:** GCC or Clang, Make, Git, system fonts and a Wayland or X11 desktop. On Debian/Ubuntu, install `build-essential git libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb1 libx11-6 libfontconfig1 fonts-dejavu-core` if needed. X11 requires `libxkbcommon-x11-0` at runtime.
 
 Then run:
 

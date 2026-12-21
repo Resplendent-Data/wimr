@@ -19,7 +19,9 @@ jobs:
       - name: Install desktop and testing dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libxcb1 libx11-6 libfontconfig1 fonts-dejavu-core xvfb xauth xdotool desktop-file-utils
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb1 libx11-6 \
+            libfontconfig1 fonts-dejavu-core xvfb xauth xdotool desktop-file-utils
       - name: Check formatting, lint and test live counters
         run: make test
       - name: Check launcher and open a live X11 window
@@ -29,6 +31,6 @@ jobs:
           xvfb-run -a sh -eu -c '
             ./target/debug/wimr &
             pid=$!
-            trap "kill $pid" EXIT
+            trap "kill $pid 2>/dev/null || true" EXIT
             timeout 20s xdotool search --all --sync --onlyvisible --pid "$pid" --name "^WIMR$"
           '
