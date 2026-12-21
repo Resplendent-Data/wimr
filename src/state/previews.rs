@@ -83,10 +83,10 @@ pub fn overview(s: &mut State) {
                 cpu: Some(cpu * weight * load + if *growing { 95. * burst } else { 0. }),
                 gpu: Some(gpu * weight * load + if *growing { 39. * burst } else { 0. }),
             };
-            readings.push(Reading {
+            readings.push(Arc::new(Reading {
                 process: p.clone(),
                 usage,
-            });
+            }));
         }
         let jitter = 2. * (t * 1.8).sin() + 1.1 * (t * 3.2).cos();
         let cpu = 25. + 24. * build + 18. * burst + 4. * (t / 3.).sin() + jitter;

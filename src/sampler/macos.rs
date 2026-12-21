@@ -1,4 +1,4 @@
-//! Read-only macOS counters. Only processes that deny libproc access use ps.
+//! Read-only macOS counters. Only processes that deny libproc access use ps estimates.
 use super::Machine;
 use crate::model::{PlatformStats, Process, Reading, Sample, System, Usage};
 use mach2::{
@@ -8,17 +8,25 @@ use mach2::{
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_void},
-    hash::{DefaultHasher, Hash, Hasher},
     mem::{size_of, zeroed},
     process::Command,
     ptr,
     sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MIB: f32 = 1_048_576.;
+const RSS_INTERVAL: Duration = Duration::from_secs(10);
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ProcessId {
+    pid: i32,
+    start: u64,
+}
 
 unsafe extern "C" {
+    fn wimr_processes(ids: *mut ProcessId, capacity: usize) -> usize;
     fn wimr_gpu(
         stats: *mut i32,
         context: *mut c_void,
@@ -101,30 +109,24 @@ fn process(pid: i32, start: u64) -> Process {
 }
 
 // macOS ps reports cumulative CPU in minutes:seconds.hundredths and RSS in KiB.
-// Include launch time to avoid carrying a rate across PID reuse.
-fn parse_ps(line: &str) -> Option<(i32, u64, u64, f32)> {
+fn parse_ps(line: &str) -> Option<(i32, (u64, f32))> {
     let mut words = line.split_ascii_whitespace();
     let pid = words.next()?.parse().ok()?;
     let mb = words.next()?.parse::<f32>().ok()? / 1024.;
     let (minutes, secs) = words.next()?.split_once(':')?;
     let seconds = minutes.parse::<f64>().ok()? * 60. + secs.parse::<f64>().ok()?;
-    let mut hash = DefaultHasher::new();
-    for _ in 0..5 {
-        words.next()?.hash(&mut hash);
-    }
-    Some((pid, hash.finish(), (seconds * 1e9).round() as u64, mb))
+    Some((pid, ((seconds * 1e9).round() as u64, mb)))
 }
 
-fn restricted_processes(pids: &[String]) -> Vec<(i32, u64, u64, f32)> {
-    if pids.is_empty() {
-        return vec![];
-    }
+// One scan costs less than passing hundreds of -p selectors to macOS ps.
+// Don't request command lines or environment data.
+fn restricted_processes() -> HashMap<i32, (u64, f32)> {
     let Ok(output) = Command::new("/bin/ps")
         .env("LC_ALL", "C")
-        .args(["-p", &pids.join(","), "-o", "pid=,rss=,time=,lstart="])
+        .args(["-A", "-o", "pid=,rss=,time="])
         .output()
     else {
-        return vec![];
+        return HashMap::new();
     };
     String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -161,9 +163,46 @@ fn gpu_rates(before: &Clients, after: &Clients, ns: f64) -> HashMap<i32, f32> {
 }
 
 struct Previous {
-    process: Arc<Process>,
+    reading: Arc<Reading>,
     ticks: u64,
     uuid: [u8; 16],
+}
+
+impl Previous {
+    fn restricted(
+        &self,
+        id: ProcessId,
+        fresh: Option<&HashMap<i32, (u64, f32)>>,
+        elapsed: Option<Duration>,
+        gpu: Option<f32>,
+    ) -> Option<Self> {
+        let process = &self.reading.process;
+        if !process.rss || process.start != id.start {
+            return None;
+        }
+        let (ticks, mut usage) = match fresh {
+            Some(values) => {
+                let &(ticks, mb) = values.get(&id.pid)?;
+                let cpu = ticks
+                    .checked_sub(self.ticks)
+                    .zip(elapsed)
+                    .map(|(delta, dt)| (delta as f64 * 100. / dt.as_nanos() as f64) as f32);
+                (ticks, Usage { mb, cpu, gpu })
+            }
+            None => (self.ticks, self.reading.usage),
+        };
+        usage.gpu = gpu;
+        let reading = Reading {
+            process: process.clone(),
+            usage,
+        }
+        .shared(Some(&self.reading));
+        Some(Self {
+            reading,
+            ticks,
+            uuid: [0; 16],
+        })
+    }
 }
 
 pub struct Sampler {
@@ -174,6 +213,8 @@ pub struct Sampler {
     cpu: Option<[u32; 4]>,
     clients: Clients,
     previous: HashMap<i32, Previous>,
+    ids: Vec<ProcessId>,
+    last_rss: Option<Instant>,
 }
 
 impl Drop for Sampler {
@@ -194,6 +235,8 @@ impl Sampler {
             cpu: None,
             clients: Clients::new(),
             previous: HashMap::new(),
+            ids: vec![ProcessId::default(); 1024],
+            last_rss: None,
         }
     }
 
@@ -279,96 +322,95 @@ impl Sampler {
             .unwrap_or_default();
         self.clients = clients;
 
-        let capacity = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
-        if capacity < 1 {
-            return Err("Cannot list processes");
-        }
-        let mut pids = vec![0i32; capacity as usize + 128];
-        let count = unsafe {
-            libc::proc_listallpids(
-                pids.as_mut_ptr().cast(),
-                size_of_val(pids.as_slice()) as i32,
-            )
+        let count = loop {
+            let count = unsafe { wimr_processes(self.ids.as_mut_ptr(), self.ids.len()) };
+            if count == 0 {
+                return Err("Cannot list processes");
+            }
+            if count <= self.ids.len() {
+                break count;
+            }
+            if self.ids.len() >= 1 << 20 {
+                return Err("Process table too large");
+            }
+            self.ids.resize(self.ids.len() * 2, ProcessId::default());
         };
-        if count < 1 {
-            return Err("Cannot list processes");
-        }
-        let mut readings = Vec::with_capacity(count as usize);
-        let mut next = HashMap::with_capacity(count as usize);
-        let mut restricted = Vec::new();
-        for &pid in pids.iter().take(count as usize) {
+        let mut readings = Vec::with_capacity(count);
+        let mut next = HashMap::with_capacity(count);
+        let rss_elapsed = self.last_rss.map(|t| now.duration_since(t));
+        let refresh = rss_elapsed.is_none_or(|dt| dt >= RSS_INTERVAL);
+        let mut estimates = None;
+        for &id in &self.ids[..count] {
+            let pid = id.pid;
             let mut info: libc::rusage_info_v0 = unsafe { zeroed() };
             if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast()) }
                 != 0
             {
-                if pid > 0 {
-                    restricted.push(pid.to_string());
+                if pid <= 0 {
+                    continue;
                 }
+                if refresh && estimates.is_none() {
+                    estimates = Some(restricted_processes());
+                    self.last_rss = Some(now);
+                }
+                let gpu = gpu.get(&pid).copied();
+                let prev = self
+                    .previous
+                    .get(&pid)
+                    .and_then(|p| p.restricted(id, estimates.as_ref(), rss_elapsed, gpu));
+                let value = if let Some(prev) = prev {
+                    prev
+                } else if let Some(&(ticks, mb)) = estimates.as_ref().and_then(|m| m.get(&pid)) {
+                    let mut p = process(pid, id.start);
+                    p.rss = true;
+                    Previous {
+                        reading: Arc::new(Reading {
+                            process: Arc::new(p),
+                            usage: Usage { mb, cpu: None, gpu },
+                        }),
+                        ticks,
+                        uuid: [0; 16],
+                    }
+                } else {
+                    continue;
+                };
+                readings.push(value.reading.clone());
+                next.insert(pid, value);
                 continue;
             }
             let ticks = info.ri_user_time + info.ri_system_time;
             let start = info.ri_proc_start_abstime;
             let uuid = info.ri_uuid;
-            let prev = self
-                .previous
-                .get(&pid)
-                .filter(|p| p.process.start == start && p.uuid == uuid);
+            let prev = self.previous.get(&pid).filter(|p| {
+                !p.reading.process.rss && p.reading.process.start == start && p.uuid == uuid
+            });
             let cpu = prev
                 .and_then(|p| ticks.checked_sub(p.ticks))
                 .zip(elapsed)
                 .map(|(delta, ns)| (delta as f64 * self.ns_per_tick * 100. / ns) as f32);
             let process = prev
-                .map(|p| p.process.clone())
+                .map(|p| p.reading.process.clone())
                 .unwrap_or_else(|| Arc::new(process(pid, start)));
-            next.insert(
-                pid,
-                Previous {
-                    process: process.clone(),
-                    ticks,
-                    uuid,
-                },
-            );
-            readings.push(Reading {
+            let reading = Reading {
                 process,
                 usage: Usage {
                     mb: info.ri_phys_footprint as f32 / MIB,
                     cpu,
                     gpu: gpu.get(&pid).copied(),
                 },
-            });
-        }
-        for (pid, start, ticks, mb) in restricted_processes(&restricted) {
-            let prev = self
-                .previous
-                .get(&pid)
-                .filter(|p| p.process.rss && p.process.start == start);
-            let cpu = prev
-                .and_then(|p| ticks.checked_sub(p.ticks))
-                .zip(elapsed)
-                .map(|(delta, ns)| (delta as f64 * 100. / ns) as f32);
-            let process = prev.map(|p| p.process.clone()).unwrap_or_else(|| {
-                let mut p = process(pid, start);
-                p.rss = true;
-                Arc::new(p)
-            });
+            }
+            .shared(prev.map(|p| &p.reading));
+            readings.push(reading.clone());
             next.insert(
                 pid,
                 Previous {
-                    process: process.clone(),
+                    reading,
                     ticks,
-                    uuid: [0; 16],
+                    uuid,
                 },
             );
-            readings.push(Reading {
-                process,
-                usage: Usage {
-                    mb,
-                    cpu,
-                    gpu: gpu.get(&pid).copied(),
-                },
-            });
         }
-        let inaccessible = (count as usize).saturating_sub(readings.len());
+        let inaccessible = count.saturating_sub(readings.len());
         self.previous = next;
         readings.sort_unstable_by(|a, b| {
             a.process
@@ -391,16 +433,45 @@ mod tests {
 
     #[test]
     fn fallback_units_and_launch_identity() {
-        let (pid, start, cpu_ns, mb) =
-            parse_ps("  412  2048 124:06.52 Sat Dec 12 08:00:09 2026").unwrap();
+        let (pid, (cpu_ns, mb)) = parse_ps("  412  2048 124:06.52").unwrap();
         assert_eq!((pid, cpu_ns, mb), (412, 7_446_520_000_000, 2.));
-        assert_ne!(
-            start,
-            parse_ps("412 2048 0:01.00 Sat Dec 12 08:00:10 2026")
-                .unwrap()
-                .1
-        );
         assert!(parse_ps("412 2048").is_none());
+        let mut p = Process::new(pid, 10, "restricted".into(), "");
+        p.rss = true;
+        let prev = Previous {
+            reading: Arc::new(Reading {
+                process: Arc::new(p),
+                usage: Usage {
+                    mb,
+                    ..Default::default()
+                },
+            }),
+            ticks: cpu_ns,
+            uuid: [0; 16],
+        };
+        let id = ProcessId { pid, start: 10 };
+        let held = prev.restricted(id, None, None, None).unwrap();
+        assert!(Arc::ptr_eq(&held.reading, &prev.reading));
+        assert!(
+            prev.restricted(ProcessId { pid, start: 11 }, None, None, None)
+                .is_none()
+        );
+        let next = HashMap::from([(pid, (cpu_ns + 2_000_000_000, 3.))]);
+        let refreshed = held
+            .restricted(id, Some(&next), Some(RSS_INTERVAL), Some(7.))
+            .unwrap();
+        assert_eq!(
+            refreshed.reading.usage,
+            Usage {
+                mb: 3.,
+                cpu: Some(20.),
+                gpu: Some(7.)
+            }
+        );
+        assert!(
+            held.restricted(id, Some(&HashMap::new()), Some(RSS_INTERVAL), None)
+                .is_none()
+        );
     }
 
     #[test]

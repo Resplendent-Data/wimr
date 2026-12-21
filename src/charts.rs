@@ -100,7 +100,7 @@ impl Series {
         };
         let y = |v| h - pad - (h - 2. * pad) * (v - self.floor) / (self.ceiling - self.floor);
         let mut segments = vec![];
-        let mut segment = Vec::with_capacity(self.data.len());
+        let mut segment: Vec<[f32; 2]> = Vec::with_capacity(self.data.len());
         let mut previous = start;
         for &(time, value) in &self.data {
             if (time - previous > gap_after(previous, end) || value.is_none())
@@ -109,7 +109,16 @@ impl Series {
                 segments.push(std::mem::take(&mut segment));
             }
             if let Some(v) = value {
-                segment.push([x(time), y(v)]);
+                let point = [x(time), y(v)];
+                // A run of equal readings only needs its two endpoints.
+                if let [.., a, b] = segment.as_mut_slice()
+                    && a[1] == point[1]
+                    && b[1] == point[1]
+                {
+                    *b = point;
+                } else {
+                    segment.push(point);
+                }
             }
             previous = time;
         }
@@ -124,7 +133,7 @@ impl Series {
                 if points.len() < 2 {
                     continue;
                 }
-                if points[1][0] - points[0][0] > 4. {
+                if points.windows(2).all(|pair| pair[1][0] - pair[0][0] > 4.) {
                     let mut path = Path::new().move_to(points[0]);
                     for pair in points.windows(2) {
                         let [[ax, ay], [bx, by]] = [pair[0], pair[1]];
@@ -173,16 +182,25 @@ impl Series {
             }
         }
         for points in segments {
-            shape = if points.len() == 1 {
-                dot(shape, points[0], 2., color)
-            } else if small {
-                shape.stroke(points, 1.45, color.alpha(0.95))
-            } else {
-                let shadow: Vec<_> = points.iter().map(|[x, y]| [*x, *y + 2.]).collect();
-                shape
-                    .stroke(shadow, 3., Color::BLACK.alpha(0.23))
-                    .stroke(points, 2., color)
-            };
+            if points.len() == 1 {
+                shape = dot(shape, points[0], 2., color);
+                continue;
+            }
+            // Rune can paint opaque polylines and individual segments directly.
+            // Translucent polylines require tessellating all overlapping turns.
+            if !small {
+                for pair in points.windows(2) {
+                    let [[x, y], [u, v]] = [pair[0], pair[1]];
+                    shape = shape.segment(
+                        [x, y + 2.],
+                        [u, v + 2.],
+                        3.,
+                        LineCap::Round,
+                        Color::BLACK.alpha(0.23),
+                    );
+                }
+            }
+            shape = shape.stroke(points, if small { 1.45 } else { 2. }, color);
         }
         if !small {
             let index = selected.unwrap_or(self.data.len() - 1);

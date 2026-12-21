@@ -1,6 +1,34 @@
 // Thin bridge for IOKit's dynamically typed properties and AppKit's icon service.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
+#import <sys/sysctl.h>
+
+// The BSD process table includes a start time even for processes whose resource
+// counters are restricted. Pair it with the PID before reusing an RSS estimate.
+struct ProcessId {
+    int32_t pid;
+    uint64_t start;
+};
+
+size_t wimr_processes(struct ProcessId *ids, size_t capacity) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t bytes = capacity * sizeof(struct kinfo_proc);
+    struct kinfo_proc *table = malloc(bytes);
+    if (!table) return 0;
+    if (sysctl(mib, 4, table, &bytes, NULL, 0) != 0) {
+        bool retry = errno == ENOMEM;
+        free(table);
+        return retry ? capacity + 1 : 0;
+    }
+    size_t count = bytes / sizeof(*table);
+    for (size_t i = 0; i < count; ++i) {
+        struct timeval t = table[i].kp_proc.p_starttime;
+        ids[i].pid = table[i].kp_proc.p_pid;
+        ids[i].start = (uint64_t)t.tv_sec * 1000000 + t.tv_usec;
+    }
+    free(table);
+    return count;
+}
 
 static NSDictionary *properties(io_registry_entry_t entry) {
     CFMutableDictionaryRef result = NULL;
@@ -21,9 +49,11 @@ void wimr_gpu(int32_t *stats, void *context,
     @autoreleasepool {
         io_service_t gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
         if (!gpu) return;
-        NSDictionary *device = properties(gpu);
-        stats[3] = number(device, @"gpu-core-count");
-        id metrics = device[@"PerformanceStatistics"];
+        id cores = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            gpu, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0));
+        if ([cores isKindOfClass:NSNumber.class]) stats[3] = [cores intValue];
+        id metrics = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            gpu, CFSTR("PerformanceStatistics"), kCFAllocatorDefault, 0));
         if ([metrics isKindOfClass:NSDictionary.class]) {
             stats[0] = number(metrics, @"Device Utilization %");
             stats[1] = number(metrics, @"Renderer Utilization %");
@@ -35,12 +65,12 @@ void wimr_gpu(int32_t *stats, void *context,
             while ((client = IOIteratorNext(children))) {
                 NSDictionary *props = properties(client);
                 uint64_t key;
-                bool valid = IORegistryEntryGetRegistryEntryID(client, &key) == KERN_SUCCESS;
+                NSArray *usage = props[@"AppUsage"];
+                bool valid = [usage isKindOfClass:NSArray.class] && usage.count &&
+                    IORegistryEntryGetRegistryEntryID(client, &key) == KERN_SUCCESS;
                 IOObjectRelease(client);
                 NSString *owner = props[@"IOUserClientCreator"];
-                NSArray *usage = props[@"AppUsage"];
-                if (!valid || ![owner isKindOfClass:NSString.class] || ![owner hasPrefix:@"pid "] ||
-                    ![usage isKindOfClass:NSArray.class]) continue;
+                if (!valid || ![owner isKindOfClass:NSString.class] || ![owner hasPrefix:@"pid "]) continue;
                 int32_t pid = [owner substringFromIndex:4].intValue;
                 uint64_t time = 0;
                 bool found = false;

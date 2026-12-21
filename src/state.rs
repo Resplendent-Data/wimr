@@ -78,7 +78,7 @@ pub struct Row {
 }
 
 impl Row {
-    fn from_entries(entries: &[Reading], grouped: bool) -> Self {
+    fn from_entries(entries: &[Arc<Reading>], grouped: bool) -> Self {
         let process = entries[0].process.clone();
         let id = if grouped {
             entries.len() as i32
@@ -99,7 +99,31 @@ impl Row {
 struct Feed {
     history: History,
     changed: bool,
+    hidden: bool,
+    unfocused: bool,
+    skipped: u8,
     error: Option<&'static str>,
+}
+
+impl Feed {
+    fn record(&mut self, sample: Result<Sample, &'static str>) -> bool {
+        self.error = sample.as_ref().err().copied();
+        if let Ok(sample) = sample {
+            self.history.push(sample);
+        }
+        // One outstanding wake is enough, including while paused. A visible
+        // background window presents every third tick but keeps all samples.
+        if self.hidden || self.changed {
+            return false;
+        }
+        if self.unfocused && self.skipped < 2 {
+            self.skipped += 1;
+            return false;
+        }
+        self.skipped = 0;
+        self.changed = true;
+        true
+    }
 }
 
 pub struct State {
@@ -156,22 +180,42 @@ impl State {
                 let start = Instant::now();
                 let Some(feed) = feed.upgrade() else { break };
                 let sample = sampler.sample();
-                let mut pending = feed.lock().unwrap();
-                pending.changed = true;
-                pending.error = sample.as_ref().err().copied();
-                if let Ok(sample) = sample {
-                    pending.history.push(sample);
-                }
-                drop(pending);
+                let notify = feed.lock().unwrap().record(sample);
                 drop(feed);
-                wake();
+                if notify {
+                    wake();
+                }
                 thread::sleep(Duration::from_secs(1).saturating_sub(start.elapsed()));
             }
         });
     }
 
+    pub fn focus(&mut self, focused: bool, tx: &mut Tx) {
+        self.feed.lock().unwrap().unfocused = !focused;
+        if focused && tx.window_visible() && self.selected.is_none() {
+            self.refresh(None);
+            tx.instant();
+        }
+    }
+
+    pub fn visibility(&mut self, visible: bool, tx: &mut Tx) {
+        self.feed.lock().unwrap().hidden = !visible;
+        if self.selected.is_some() {
+            return;
+        }
+        if visible {
+            self.refresh(None);
+            tx.instant();
+        } else {
+            // The feed owns the rolling window. Avoid pinning a second hour
+            // of expired samples while minimized.
+            self.samples.clear();
+            self.rows.clear();
+        }
+    }
+
     pub fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
-        if self.selected.is_some() || !self.feed.lock().unwrap().changed {
+        if !tx.window_visible() || self.selected.is_some() || !self.feed.lock().unwrap().changed {
             return false;
         }
         self.refresh(None);
@@ -184,6 +228,7 @@ impl State {
         self.samples = feed.history.window(self.seconds);
         self.error = feed.error;
         feed.changed = false;
+        feed.skipped = 0;
         drop(feed);
         self.selected = time.and_then(|t| self.nearest(t));
         self.rebuild();
@@ -267,7 +312,7 @@ impl State {
             }
         }
         let query = self.search.text.trim().to_lowercase();
-        let matches = |r: &Reading| {
+        let matches = |r: &Arc<Reading>| {
             query.is_empty()
                 || r.process.group.to_lowercase().contains(&query)
                 || r.process.name.to_lowercase().contains(&query)
@@ -379,6 +424,48 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    #[test]
+    fn returning_to_a_live_window_catches_up_without_moving_a_paused_cursor() {
+        let mut state = fixture();
+        let mut tx = Tx::default();
+        state.visibility(false, &mut tx);
+        {
+            let mut feed = state.feed.lock().unwrap();
+            assert!(feed.hidden);
+            assert!(!feed.record(Ok(Sample {
+                time: 6000,
+                ..Default::default()
+            })));
+        }
+        assert!(state.samples.is_empty());
+        state.visibility(true, &mut tx);
+        assert_eq!(state.current().unwrap().time, 6000);
+        state.select_sample(1);
+        state.visibility(false, &mut tx);
+        state.visibility(true, &mut tx);
+        assert_eq!(state.current().unwrap().time, 2000);
+        assert!(!state.feed.lock().unwrap().hidden);
+    }
+
+    #[test]
+    fn background_updates_coalesce_without_skipping_history() {
+        let mut state = fixture();
+        let mut tx = Tx::default();
+        state.focus(false, &mut tx);
+        for time in 6..=9 {
+            let notify = state.feed.lock().unwrap().record(Ok(Sample {
+                time: time * 1000,
+                ..Default::default()
+            }));
+            assert_eq!(notify, time == 8);
+        }
+        state.focus(true, &mut tx);
+        assert_eq!(state.samples.len(), 9);
+        assert!(state.feed.lock().unwrap().record(Err("unavailable")));
+        assert!(state.poll(0., &mut tx));
+        assert_eq!(state.error, Some("unavailable"));
+    }
+
     fn fixture() -> State {
         let mut state = State::new();
         for second in 0..=4 {
@@ -394,14 +481,14 @@ mod tests {
                 if second < 2 && pid == 3 {
                     continue;
                 }
-                sample.readings.push(Reading {
+                sample.readings.push(Arc::new(Reading {
                     process: Arc::new(Process::new(pid, 1, name.to_string(), "")),
                     usage: Usage {
                         mb,
                         cpu: Some(5.),
                         gpu,
                     },
-                });
+                }));
             }
             state.feed.lock().unwrap().history.push(sample);
         }
@@ -454,14 +541,14 @@ mod tests {
                 if p.pid == 20 && second < 2000 {
                     continue;
                 }
-                sample.readings.push(Reading {
+                sample.readings.push(Arc::new(Reading {
                     process: p.clone(),
                     usage: Usage {
                         mb: 100. + t * (p.pid - 5) as f32 / 200.,
                         cpu: sample.system.usage.cpu,
                         gpu: sample.system.usage.gpu,
                     },
-                });
+                }));
             }
             feed.history.push(sample);
         }

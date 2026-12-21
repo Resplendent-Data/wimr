@@ -1,6 +1,6 @@
 use std::{collections::VecDeque, sync::Arc};
 
-#[derive(Debug, Default, Copy, Clone)]
+#[derive(Debug, Default, Copy, Clone, PartialEq)]
 pub struct Usage {
     pub mb: f32,
     pub cpu: Option<f32>,
@@ -47,7 +47,22 @@ pub struct Reading {
     pub usage: Usage,
 }
 
-pub fn aggregate(readings: &[Reading]) -> Usage {
+impl Reading {
+    // Most processes are idle across ticks. Keep one immutable reading for an
+    // unchanged run, without rounding counters or retaining a chain of samples.
+    pub fn shared(self, previous: Option<&Arc<Self>>) -> Arc<Self> {
+        if let Some(old) = previous
+            && Arc::ptr_eq(&old.process, &self.process)
+            && old.usage == self.usage
+        {
+            old.clone()
+        } else {
+            Arc::new(self)
+        }
+    }
+}
+
+pub fn aggregate(readings: &[Arc<Reading>]) -> Usage {
     fn sum(a: Option<f32>, b: Option<f32>) -> Option<f32> {
         match (a, b) {
             (Some(a), Some(b)) => Some(a + b),
@@ -97,12 +112,12 @@ pub struct Sample {
     pub time: u64, // unix milliseconds
     pub system: System,
     // Ordered by (group, pid). Binary search keeps per-row history inexpensive.
-    pub readings: Vec<Reading>,
+    pub readings: Vec<Arc<Reading>>,
     pub inaccessible: usize,
 }
 
 impl Sample {
-    pub fn group(&self, key: &str) -> &[Reading] {
+    pub fn group(&self, key: &str) -> &[Arc<Reading>] {
         let first = self
             .readings
             .partition_point(|r| r.process.group_key() < key);
@@ -180,6 +195,22 @@ mod tests {
     }
 
     #[test]
+    fn share_only_identical_readings_of_the_same_process() {
+        let process = || Arc::new(Process::new(7, 12, "Editor".into(), ""));
+        let old = Arc::new(Reading {
+            process: process(),
+            usage: Usage::default(),
+        });
+        let mut next = (*old).clone();
+        assert!(Arc::ptr_eq(&old, &next.clone().shared(Some(&old))));
+        next.usage.gpu = Some(0.);
+        assert!(!Arc::ptr_eq(&old, &next.clone().shared(Some(&old))));
+        next.usage = old.usage;
+        next.process = process();
+        assert!(!Arc::ptr_eq(&old, &next.shared(Some(&old))));
+    }
+
+    #[test]
     fn rolling_history_has_two_resolutions_and_expires_on_sleep() {
         let mut history = History::default();
         for t in 0..=7200 {
@@ -213,10 +244,10 @@ mod tests {
             mb: 42.,
         };
         let mut sample = sample_at(10);
-        sample.readings.push(Reading {
+        sample.readings.push(Arc::new(Reading {
             process: process.clone(),
             usage,
-        });
+        }));
         let later = Process::new(
             20,
             8,

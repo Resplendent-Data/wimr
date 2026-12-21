@@ -6,7 +6,8 @@ use crate::model::{PlatformStats, Process, Reading, Sample, System, Usage};
 use std::{
     collections::HashMap,
     fs,
-    path::Path,
+    io::Read,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -110,7 +111,7 @@ fn process_stat(stat: &str) -> Option<Stat<'_>> {
 }
 
 struct Previous {
-    process: Arc<Process>,
+    reading: Arc<Reading>,
     ticks: u64,
 }
 
@@ -135,19 +136,30 @@ impl Sampler {
         }
     }
 
-    fn reading(&self, dir: &Path, pid: i32, elapsed: Option<f64>) -> Option<(Reading, Previous)> {
-        let bytes = fs::read(dir.join("stat")).ok()?;
-        let text = String::from_utf8_lossy(&bytes);
+    fn reading(
+        &self,
+        mut path: PathBuf,
+        pid: i32,
+        elapsed: Option<f64>,
+        buffer: &mut Vec<u8>,
+    ) -> Option<(Reading, u64)> {
+        // procfs reports zero-length files. Reuse the same read buffer for
+        // every PID instead of growing a new allocation for each stat file.
+        buffer.clear();
+        path.push("stat");
+        fs::File::open(&path).ok()?.read_to_end(buffer).ok()?;
+        let text = String::from_utf8_lossy(buffer);
         let stat = process_stat(&text)?;
         let previous = self
             .previous
             .get(&pid)
-            .filter(|p| p.process.start == stat.start);
+            .filter(|p| p.reading.process.start == stat.start);
         let cpu = previous
             .and_then(|p| stat.ticks.checked_sub(p.ticks))
             .zip(elapsed)
             .map(|(ticks, secs)| (100. * ticks as f64 / (secs * self.ticks_per_sec)) as f32);
-        let exe = fs::read_link(dir.join("exe")).ok();
+        path.set_file_name("exe");
+        let exe = fs::read_link(path).ok();
         let name = exe
             .as_deref()
             .and_then(Path::file_name)
@@ -156,24 +168,15 @@ impl Sampler {
         // procfs adds this suffix when an update replaces a running executable.
         let name = name.strip_suffix(" (deleted)").unwrap_or(name);
         let process = previous
-            .filter(|p| p.process.name == name)
-            .map(|p| p.process.clone())
+            .filter(|p| p.reading.process.name == name)
+            .map(|p| p.reading.process.clone())
             .unwrap_or_else(|| Arc::new(Process::new(pid, stat.start, name.into(), "")));
         let usage = Usage {
             mb: stat.pages as f32 * self.page_mb,
             cpu,
             gpu: None,
         };
-        Some((
-            Reading {
-                process: process.clone(),
-                usage,
-            },
-            Previous {
-                process,
-                ticks: stat.ticks,
-            },
-        ))
+        Some((Reading { process, usage }, stat.ticks))
     }
 
     pub fn sample(&mut self) -> Result<Sample, &'static str> {
@@ -204,7 +207,8 @@ impl Sampler {
                     .ok()
             });
         let mut readings = Vec::with_capacity(self.previous.len());
-        let mut next = HashMap::with_capacity(self.previous.len());
+        let mut ticks = Vec::with_capacity(self.previous.len());
+        let mut buffer = Vec::with_capacity(1024);
         let mut inaccessible = 0;
         for entry in fs::read_dir("/proc")
             .map_err(|_| "Cannot list processes")?
@@ -213,14 +217,31 @@ impl Sampler {
             let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else {
                 continue;
             };
-            if let Some((reading, prev)) = self.reading(&entry.path(), pid, elapsed) {
-                next.insert(pid, prev);
+            if let Some((reading, total)) = self.reading(entry.path(), pid, elapsed, &mut buffer) {
+                ticks.push(total);
                 readings.push(reading);
             } else {
                 inaccessible += 1;
             }
         }
         self.gpu.sample(&mut system, &mut readings, now);
+        let mut next = HashMap::with_capacity(readings.len());
+        let mut readings: Vec<_> = readings
+            .into_iter()
+            .zip(ticks)
+            .map(|(r, ticks)| {
+                let pid = r.process.pid;
+                let reading = r.shared(self.previous.get(&pid).map(|p| &p.reading));
+                next.insert(
+                    pid,
+                    Previous {
+                        reading: reading.clone(),
+                        ticks,
+                    },
+                );
+                reading
+            })
+            .collect();
         readings.sort_unstable_by(|a, b| {
             let (a, b) = (&a.process, &b.process);
             (a.group_key(), a.pid).cmp(&(b.group_key(), b.pid))

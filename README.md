@@ -40,7 +40,9 @@ In this example, one browser renderer accounts for most of the memory growth. So
 
 **Live** pauses the view and **Go live** resumes it. Space toggles when no control is focused. **Esc** clears search, resumes live updates or goes back, in that order.
 
-Sampling continues once per second while paused. History stays in memory for the session: every second for five minutes, then one snapshot every ten seconds up to an hour. Short peaks between older snapshots may be missed. Quitting clears history.
+WIMR samples once per second, even while paused or hidden. The live window refreshes every second in focus and every three seconds when another window has focus. Display updates stop when the system reports the window is hidden.
+
+History stays in memory for the session: every second for five minutes, then one snapshot every ten seconds up to an hour. Unchanged process readings share storage. Short peaks between older snapshots may be missed. Quitting clears history.
 
 ## Reading the counters
 
@@ -58,7 +60,7 @@ Sampling continues once per second while paused. History stays in memory for the
 
 ### macOS
 
-- The system memory estimate combines non-purgeable internal pages, wired pages and compressed storage. Rows use physical footprint. For restricted processes WIMR calls `/bin/ps` with just those PIDs; `~` marks totals that include RSS.
+- The system memory estimate combines non-purgeable internal pages, wired pages and compressed storage. Rows use physical footprint. `~` marks totals that include restricted processes. Every ten seconds WIMR reads PID, resident memory (RSS) and cumulative CPU time in one `/bin/ps` scan. For restricted processes it holds the latest RSS and interval-average CPU between scans, checking PID and start time every second. Short-lived restricted processes can be missed. Direct counters still update every second.
 - Device, renderer and tiler utilization come from the first IOKit `IOAccelerator`. Rows show elapsed GPU time from each client's `AppUsage` counters per sampling interval.
 
 ## Development

@@ -310,13 +310,18 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
         )
         .child(space());
     if let Some(scope) = scope {
-        if metric == Metric::Memory
+        if metric != Metric::Gpu
             && sample
                 .group(scope.process.group_key())
                 .iter()
                 .any(|r| r.process.rss && (scope.grouped || r.process.pid == scope.process.pid))
         {
-            heading = heading.child(label("Includes RSS", 11.5, 480., glass_dim));
+            let note = if metric == Metric::Memory {
+                "Includes RSS · 10s"
+            } else {
+                "Includes 10s avg"
+            };
+            heading = heading.child(label(note, 11.5, 480., glass_dim));
         }
     } else {
         let extra = match metric {
@@ -522,7 +527,7 @@ fn header(s: &State, columns: Columns, t: Skin) -> El {
             if cfg!(target_os = "linux") {
                 "Resident memory (RSS). Shared pages can count toward multiple processes."
             } else {
-                "Physical footprint. ~ marks a total that includes resident memory (RSS) for restricted processes."
+                "Physical footprint. ~ includes restricted processes whose RSS and CPU refresh every 10 seconds."
             },
         ),
         (
@@ -599,7 +604,9 @@ fn process_row(s: &State, index: usize, columns: Columns, t: Skin) -> El {
                 .help(scope.name()),
         );
     if *rss {
-        name = name.help("macOS restricts footprint access. ~ includes resident memory (RSS).");
+        name = name.help(
+            "~ includes restricted processes. Their RSS and average CPU refresh every 10 seconds.",
+        );
     }
     let mut ram_cell = cell(columns.ram);
     if columns.ram > 96. {

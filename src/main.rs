@@ -25,6 +25,8 @@ fn app() -> App<State> {
     .color_scheme(ColorScheme::System)
     .cpu_first(CpuFirst::Only)
     .frame_latency(1)
+    .on_focus(State::focus)
+    .on_visibility(State::visibility)
     .on_key_capture(State::key)
 }
 
