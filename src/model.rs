@@ -1,0 +1,214 @@
+use std::{collections::VecDeque, sync::Arc};
+
+#[derive(Debug, Default, Copy, Clone)]
+pub struct Usage {
+    pub mb: f32,
+    pub cpu: Option<f32>,
+    pub gpu: Option<f32>,
+}
+
+#[derive(Debug)]
+pub struct Process {
+    pub pid: i32,
+    pub start: u64,
+    pub name: String,
+    pub group: String,
+    pub bundle: Option<String>,
+    pub rss: bool,
+}
+
+impl Process {
+    pub fn new(pid: i32, start: u64, name: String, path: &str) -> Self {
+        // Use the outer bundle, including for nested renderer and GPU helpers.
+        let bundle = path.find(".app/").map(|end| path[..end + 4].to_string());
+        let group = bundle
+            .as_deref()
+            .and_then(|b| b.strip_suffix(".app")?.rsplit('/').next())
+            .unwrap_or(&name)
+            .to_owned();
+        Self {
+            pid,
+            start,
+            name,
+            group,
+            bundle,
+            rss: false,
+        }
+    }
+
+    pub fn group_key(&self) -> &str {
+        self.bundle.as_deref().unwrap_or(&self.group)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Reading {
+    pub process: Arc<Process>,
+    pub usage: Usage,
+}
+
+pub fn aggregate(readings: &[Reading]) -> Usage {
+    fn sum(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+        match (a, b) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => a.or(b),
+        }
+    }
+    readings.iter().fold(Usage::default(), |total, r| Usage {
+        mb: total.mb + r.usage.mb,
+        cpu: sum(total.cpu, r.usage.cpu),
+        gpu: sum(total.gpu, r.usage.gpu),
+    })
+}
+
+#[derive(Debug, Default)]
+pub struct System {
+    pub usage: Usage,
+    pub gpu_cores: Option<i32>,
+    pub user: Option<f32>,
+    pub system: Option<f32>,
+    pub renderer: Option<f32>,
+    pub tiler: Option<f32>,
+    pub wired: f32,
+    pub compressed: f32,
+    pub swap: Option<f32>,
+    pub pressure: Option<i32>,
+}
+
+#[derive(Debug, Default)]
+pub struct Sample {
+    pub time: u64, // unix milliseconds
+    pub system: System,
+    // Ordered by (group, pid). Binary search keeps per-row history inexpensive.
+    pub readings: Vec<Reading>,
+    pub inaccessible: usize,
+}
+
+impl Sample {
+    pub fn group(&self, key: &str) -> &[Reading] {
+        let first = self
+            .readings
+            .partition_point(|r| r.process.group_key() < key);
+        let tail = &self.readings[first..];
+        let len = tail.partition_point(|r| r.process.group_key() == key);
+        &tail[..len]
+    }
+
+    pub fn lookup(&self, p: &Process, grouped: bool) -> Option<Usage> {
+        let entries = self.group(p.group_key());
+        if grouped {
+            return (!entries.is_empty()).then(|| aggregate(entries));
+        }
+        let index = entries
+            .binary_search_by_key(&p.pid, |r| r.process.pid)
+            .ok()?;
+        let r = &entries[index];
+        (r.process.start == p.start).then_some(r.usage)
+    }
+}
+
+// Retain every sample for five minutes and one snapshot per ten seconds
+// thereafter. Time and count limits also bound storage across sleep/clock changes.
+#[derive(Default, Clone)]
+pub struct History {
+    recent: VecDeque<Arc<Sample>>,
+    older: VecDeque<Arc<Sample>>,
+}
+
+impl History {
+    pub fn push(&mut self, sample: Sample) {
+        let now = sample.time;
+        if self.recent.back().is_some_and(|last| now <= last.time) {
+            *self = Self::default();
+        }
+        self.recent.push_back(Arc::new(sample));
+        while self.recent.len() > 305 || self.recent.front().is_some_and(|s| now - s.time > 300_000)
+        {
+            let old = self.recent.pop_front().unwrap();
+            if self
+                .older
+                .back()
+                .is_none_or(|prev| old.time / 10_000 != prev.time / 10_000)
+            {
+                self.older.push_back(old);
+            }
+        }
+        while self.older.front().is_some_and(|s| now - s.time > 3_600_000) {
+            self.older.pop_front();
+        }
+    }
+
+    pub fn window(&self, seconds: u64) -> Vec<Arc<Sample>> {
+        let Some(last) = self.recent.back() else {
+            return vec![];
+        };
+        self.older
+            .iter()
+            .chain(&self.recent)
+            .filter(|s| last.time - s.time <= seconds * 1000)
+            .cloned()
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_at(seconds: u64) -> Sample {
+        Sample {
+            time: seconds * 1000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rolling_history_has_two_resolutions_and_expires_on_sleep() {
+        let mut history = History::default();
+        for t in 0..=7200 {
+            history.push(sample_at(t));
+        }
+        assert_eq!(history.window(60).len(), 61);
+        assert_eq!(history.window(300).len(), 301);
+        let hour = history.window(3600);
+        assert_eq!(hour.len(), 631);
+        assert_eq!(hour[0].time, 3_600_000);
+        assert_eq!(hour[1].time, 3_610_000);
+        assert_eq!(hour[629].time, 7_199_000);
+        history.push(sample_at(12_000));
+        assert_eq!(history.window(3600).len(), 1);
+        history.push(sample_at(30));
+        assert_eq!(history.window(3600)[0].time, 30_000);
+    }
+
+    #[test]
+    fn nested_helpers_and_reused_pids() {
+        let process = Arc::new(Process::new(
+            20,
+            7,
+            "Helper".into(),
+            "/Applications/Browser.app/Contents/Renderer.app/Contents/MacOS/Helper",
+        ));
+        assert_eq!(process.group, "Browser");
+        let usage = Usage {
+            cpu: Some(0.),
+            gpu: None,
+            mb: 42.,
+        };
+        let mut sample = sample_at(10);
+        sample.readings.push(Reading {
+            process: process.clone(),
+            usage,
+        });
+        let later = Process::new(
+            20,
+            8,
+            "Helper".into(),
+            "/Applications/Browser.app/Contents/Helper",
+        );
+        assert!(sample.lookup(&later, false).is_none());
+        assert_eq!(sample.lookup(&later, true).unwrap().mb, 42.);
+        assert_eq!(sample.lookup(&later, true).unwrap().gpu, None);
+        assert_eq!(sample.lookup(&process, false).unwrap().cpu, Some(0.));
+    }
+}
