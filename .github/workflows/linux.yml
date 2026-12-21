@@ -1,0 +1,34 @@
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Install desktop and testing dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libxcb1 libx11-6 libfontconfig1 fonts-dejavu-core xvfb xauth xdotool desktop-file-utils
+      - name: Check formatting, lint and test live counters
+        run: make test
+      - name: Check launcher and open a live X11 window
+        run: |
+          desktop-file-validate linux/app.wimr.monitor.desktop
+          cargo build --locked
+          xvfb-run -a sh -eu -c '
+            ./target/debug/wimr &
+            pid=$!
+            trap "kill $pid" EXIT
+            timeout 20s xdotool search --all --sync --onlyvisible --pid "$pid" --name "^WIMR$"
+          '
