@@ -33,12 +33,13 @@ fn average(data: &[(u64, Option<f32>)]) -> Option<f32> {
 }
 
 impl Metric {
-    // The three traces sit behind glass in both appearances.
+    // The traces sit behind glass in both appearances.
     pub fn lit(self) -> Color {
         match self {
             Self::Memory => rgb(0xb69aff),
             Self::Cpu => rgb(0xffab73),
             Self::Gpu => rgb(0x53e1ce),
+            Self::Power => rgb(0xffda67),
         }
     }
 }
@@ -56,13 +57,7 @@ impl Series {
         let data: Vec<_> = s
             .samples
             .iter()
-            .map(|sample| {
-                let usage = match scope {
-                    Some(process) => process.lookup(sample),
-                    None => Some(sample.system.usage),
-                };
-                (sample.time, usage.and_then(|u| metric.value(u)))
-            })
+            .map(|sample| (sample.time, metric.reading(sample, scope)))
             .collect();
         let values = data.iter().filter_map(|point| point.1);
         let peak = values.clone().reduce(f32::max);
@@ -72,6 +67,8 @@ impl Series {
         let (floor, ceiling) = if metric == Metric::Memory {
             let span = (max - min).max(max * 0.012).max(8.);
             ((min - span * 0.55).max(0.), max + span * 0.32)
+        } else if metric == Metric::Power {
+            (0., (max * 1.08).max(1.))
         } else {
             (0., (max / 10.).ceil().max(2.5) * 10.)
         };

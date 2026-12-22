@@ -79,6 +79,8 @@ pub fn aggregate(readings: &[Arc<Reading>]) -> Usage {
 #[derive(Debug, Default)]
 pub struct System {
     pub usage: Usage,
+    // Machine-wide power belongs to each snapshot, never to a process row.
+    pub watts: Option<f32>,
     pub user: Option<f32>,
     pub system: Option<f32>,
     pub swap: Option<f32>,
@@ -100,6 +102,7 @@ pub struct PlatformStats {
 #[derive(Debug, Default)]
 pub struct PlatformStats {
     pub available: f32,
+    pub battery_draw: bool,
     pub cached: f32,
     pub stall: Option<f32>,
     pub gpu_source: Option<&'static str>,

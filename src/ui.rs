@@ -25,6 +25,7 @@ const CPU: &str =
 const MEMORY: &str =
     "M2 6H22V16H2ZM5 16V19M9 16V19M15 16V19M19 16V19M6 10V12M10 10V12M14 10V12M18 10V12";
 const GPU: &str = "M12 2L22 7.5L12 13L2 7.5ZM2 12L12 17.5L22 12M2 16.5L12 22L22 16.5";
+const POWER: &str = "M14 2L4 14H11L10 22L20 10H13L14 2Z";
 #[cfg(target_os = "macos")]
 const TERMINAL: &str =
     "M5 3H19Q22 3 22 6V18Q22 21 19 21H5Q2 21 2 18V6Q2 3 5 3ZM7 8L11 12L7 16M13 16H17";
@@ -238,64 +239,64 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
     let sample = s.current().unwrap();
     let system = &sample.system;
     let scope = s.stack.last();
-    let usage = match scope {
-        Some(scope) => scope.lookup(sample),
-        None => Some(system.usage),
-    };
-    let value = usage.and_then(|u| metric.value(u));
+    let compact = width < 225.;
+    let value = metric.reading(sample, scope);
     let series = Series::new(s, metric, scope);
     let (glyph, suffix, big) = match (metric, value) {
         (Metric::Memory, Some(mb)) if mb >= 1024. => (MEMORY, "GB", format!("{:.1}", mb / 1024.)),
         (Metric::Memory, Some(mb)) => (MEMORY, "MB", format!("{mb:.1}")),
         (Metric::Memory, None) => (MEMORY, "", "—".into()),
+        (Metric::Power, Some(w)) => (POWER, "W", format!("{w:.1}")),
+        (Metric::Power, None) => (POWER, "", "—".into()),
         _ => (
             if metric == Metric::Cpu { CPU } else { GPU },
             if value.is_some() { "%" } else { "" },
             value.map_or_else(|| "—".into(), |v| format!("{v:.1}")),
         ),
     };
-    let details = if scope.is_some() {
-        let format = |v: Option<f32>| {
-            if metric == Metric::Memory {
-                v.map_or("—".into(), memory)
-            } else {
-                pct(v)
-            }
-        };
-        [
-            ("Average", format(series.mean)),
-            ("Peak", format(series.peak)),
-        ]
-    } else {
-        match metric {
-            #[cfg(target_os = "macos")]
-            Metric::Memory => [
-                ("Wired", gb(system.details.wired)),
-                ("Compressed", gb(system.details.compressed)),
-            ],
-            #[cfg(target_os = "linux")]
-            Metric::Memory => [
-                ("Available", gb(system.details.available)),
-                ("Cached", gb(system.details.cached)),
-            ],
-            Metric::Cpu => [("User", pct(system.user)), ("System", pct(system.system))],
-            #[cfg(target_os = "macos")]
-            Metric::Gpu => [
-                ("Renderer", pct(system.details.renderer)),
-                ("Tiler", pct(system.details.tiler)),
-            ],
-            #[cfg(target_os = "linux")]
-            Metric::Gpu => [
-                (
-                    "VRAM used",
-                    system.details.vram_used.map_or("—".into(), memory),
-                ),
-                (
-                    "VRAM total",
-                    system.details.vram_total.map_or("—".into(), memory),
-                ),
-            ],
+    let details = match (metric, scope) {
+        (Metric::Power, _) | (_, Some(_)) => {
+            let format = |v: Option<f32>| {
+                if metric == Metric::Memory {
+                    v.map_or("—".into(), memory)
+                } else if metric == Metric::Power {
+                    v.map_or("—".into(), |w| format!("{w:.1} W"))
+                } else {
+                    pct(v)
+                }
+            };
+            [
+                ("Average", format(series.mean)),
+                ("Peak", format(series.peak)),
+            ]
         }
+        #[cfg(target_os = "macos")]
+        (Metric::Memory, None) => [
+            ("Wired", gb(system.details.wired)),
+            ("Compressed", gb(system.details.compressed)),
+        ],
+        #[cfg(target_os = "linux")]
+        (Metric::Memory, None) => [
+            ("Available", gb(system.details.available)),
+            ("Cached", gb(system.details.cached)),
+        ],
+        (Metric::Cpu, None) => [("User", pct(system.user)), ("System", pct(system.system))],
+        #[cfg(target_os = "macos")]
+        (Metric::Gpu, None) => [
+            ("Renderer", pct(system.details.renderer)),
+            ("Tiler", pct(system.details.tiler)),
+        ],
+        #[cfg(target_os = "linux")]
+        (Metric::Gpu, None) => [
+            (
+                "VRAM used",
+                system.details.vram_used.map_or("—".into(), memory),
+            ),
+            (
+                "VRAM total",
+                system.details.vram_total.map_or("—".into(), memory),
+            ),
+        ],
     };
     let glass_ink = rgb(0xf2f2fb);
     let glass_dim = rgb(0xbdbdd9);
@@ -309,7 +310,7 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
                 .color(glass_ink),
         )
         .child(space());
-    if let Some(scope) = scope {
+    if let Some(scope) = scope.filter(|_| metric != Metric::Power) {
         if metric != Metric::Gpu
             && sample
                 .group(scope.process.group_key())
@@ -321,10 +322,21 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
             } else {
                 "Includes 10s avg"
             };
-            heading = heading.child(label(note, 11.5, 480., glass_dim));
+            heading = heading
+                .child(label(if compact { "10s" } else { note }, 11.5, 480., glass_dim).help(note));
         }
     } else {
         let extra = match metric {
+            #[cfg(target_os = "linux")]
+            Metric::Power if system.details.battery_draw => {
+                heading = heading.help("Battery discharge in watts. Unavailable while charging.");
+                "Battery".into()
+            }
+            Metric::Power => {
+                heading = heading.help("Whole-system power draw in watts. A dash means no sensor reading is available.");
+                "System".into()
+            }
+            Metric::Memory if compact => format!("{:.0} GB", s.machine.memory_mb / 1024.),
             Metric::Memory => format!("{:.0} GB total", s.machine.memory_mb / 1024.),
             Metric::Cpu => format!("{} cores", s.machine.cores),
             #[cfg(target_os = "macos")]
@@ -335,17 +347,34 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
             #[cfg(target_os = "linux")]
             Metric::Gpu => system.details.gpu_source.unwrap_or("Unavailable").into(),
         };
-        heading = heading.child(label(extra, 11.5, 500., glass_dim));
+        heading = heading.child(label(extra, 11.5, 500., glass_dim).min_w(0.).truncate());
     }
     let mut stats = row().center_y();
     for (i, (name, value)) in details.into_iter().enumerate() {
         if i == 1 {
             stats = stats.child(t.divider().h(28.));
         }
+        let name = match (compact, name) {
+            (true, "Compressed") => "Comp.",
+            (true, "VRAM used") => "Used",
+            (true, "VRAM total") => "Total",
+            _ => name,
+        };
         stats = stats.child(
             col().grow(1.).center().gap(4.).child(t.legend(name)).child(
-                t.display(el().h(23.).min_w(76.).px(7.).center(), 6.)
-                    .child(label(value, 13., 650., metric.lit())),
+                t.display(
+                    el().h(23.)
+                        .min_w(if compact { 64. } else { 76. })
+                        .px(if compact { 3. } else { 7. })
+                        .center(),
+                    6.,
+                )
+                .child(label(
+                    value,
+                    if compact { 11.5 } else { 13. },
+                    650.,
+                    metric.lit(),
+                )),
             ),
         );
     }
@@ -356,8 +385,12 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
             row()
                 .h(39.)
                 .center_y()
-                .gap(if metric == Metric::Memory { 6. } else { 2. })
-                .child(label(big, 35., 640., glass_ink))
+                .gap(if matches!(metric, Metric::Memory | Metric::Power) {
+                    6.
+                } else {
+                    2.
+                })
+                .child(label(big, if compact { 29. } else { 35. }, 640., glass_ink))
                 .child(label(suffix, 18., 560., metric.lit()).mt(9.)),
         )
         .child(charts::chart(&series, metric, s.selected, width - 46.));
@@ -861,8 +894,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         )));
     }
     let mut cards = row().px(GUTTER).gap(GAP).pb(14.);
+    let count = Metric::ALL.len() as f32;
+    let card_width = (width - 2. * GUTTER - (count - 1.) * GAP) / count;
     for m in Metric::ALL {
-        cards = cards.child(summary(s, m, (width - 2. * GUTTER - 2. * GAP) / 3., t));
+        cards = cards.child(summary(s, m, card_width, t));
     }
     let columns = Columns::new(width);
     let sheet = t

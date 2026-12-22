@@ -101,6 +101,7 @@ pub fn overview(s: &mut State) {
                     gpu: Some(gpu),
                 },
                 user: Some(cpu * 0.8),
+                watts: Some(7.5 + 0.53 * cpu + 0.29 * gpu + 1.6 * (t / 4.).cos()),
                 system: Some(cpu * 0.2),
                 swap: Some(0.),
                 #[cfg(target_os = "macos")]
@@ -115,6 +116,7 @@ pub fn overview(s: &mut State) {
                 #[cfg(target_os = "linux")]
                 details: PlatformStats {
                     available: s.machine.memory_mb - mb,
+                    battery_draw: false,
                     cached: 8150.,
                     stall: Some(0.),
                     gpu_source: Some("DRM"),

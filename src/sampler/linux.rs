@@ -1,5 +1,6 @@
 //! Linux procfs counters. No root access, shell commands or per-PID subprocesses.
 mod gpu;
+mod power;
 
 use super::Machine;
 use crate::model::{PlatformStats, Process, Reading, Sample, System, Usage};
@@ -122,6 +123,7 @@ pub struct Sampler {
     cpu: Option<Ticks>,
     previous: HashMap<i32, Previous>,
     gpu: gpu::Gpu,
+    power: power::Sensor,
 }
 
 impl Sampler {
@@ -133,6 +135,7 @@ impl Sampler {
             cpu: None,
             previous: HashMap::new(),
             gpu: gpu::Gpu::new(),
+            power: power::Sensor::discover(Path::new("/sys/class")),
         }
     }
 
@@ -225,6 +228,8 @@ impl Sampler {
             }
         }
         self.gpu.sample(&mut system, &mut readings, now);
+        system.watts = self.power.watts();
+        system.details.battery_draw = matches!(self.power, power::Sensor::Batteries(_));
         let mut next = HashMap::with_capacity(readings.len());
         let mut readings: Vec<_> = readings
             .into_iter()

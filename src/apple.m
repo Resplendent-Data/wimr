@@ -3,6 +3,66 @@
 #import <IOKit/IOKitLib.h>
 #import <sys/sysctl.h>
 
+// AppleSMC user-client layout. Only query the type and read the PSTR
+// (system total) sensor. No writes, privileged helper or polling process.
+typedef struct {
+    uint32_t key;
+    uint8_t version[6];
+    uint32_t limits[4];
+    struct { uint32_t size, type; uint8_t attributes; } info;
+    uint8_t result, status, command;
+    uint32_t data;
+    uint8_t bytes[32];
+} SmcRequest;
+_Static_assert(sizeof(SmcRequest) == 80, "Unexpected SMC request layout");
+
+static bool read_system_power(io_connect_t connection, uint8_t command, SmcRequest *output) {
+    SmcRequest input = { .key = 'PSTR', .command = command };
+    if (command == 5) input.info.size = sizeof(float);
+    size_t size = sizeof(*output);
+    return IOConnectCallStructMethod(connection, 2, &input, sizeof(input), output, &size)
+        == KERN_SUCCESS && size == sizeof(*output) && output->result == 0;
+}
+
+io_connect_t wimr_power_open(void) {
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
+    if (!service) return 0;
+    io_connect_t connection = 0;
+    kern_return_t result = IOServiceOpen(service, mach_task_self(), 0, &connection);
+    IOObjectRelease(service);
+    if (result != KERN_SUCCESS) return 0;
+    SmcRequest output = {0};
+    if (read_system_power(connection, 9, &output) && output.info.type == 'flt '
+        && output.info.size == sizeof(float)) return connection;
+    IOServiceClose(connection);
+    return 0;
+}
+
+void wimr_power_close(io_connect_t connection) {
+    if (connection) IOServiceClose(connection);
+}
+
+float wimr_watts(io_connect_t connection) {
+    SmcRequest output = {0};
+    if (connection && read_system_power(connection, 5, &output)) {
+        float watts;
+        memcpy(&watts, output.bytes, sizeof(watts));
+        if (isfinite(watts) && watts > 0) return watts;
+    }
+    // Some laptops only publish a slower system load in milliwatts.
+    // SystemPowerIn also includes battery charging, so never substitute it.
+    @autoreleasepool {
+        io_service_t battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+        if (!battery) return -1;
+        id data = CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            battery, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0));
+        IOObjectRelease(battery);
+        if (![data isKindOfClass:NSDictionary.class]) return -1;
+        id load = data[@"SystemLoad"];
+        return [load isKindOfClass:NSNumber.class] ? [load longLongValue] / 1000.f : -1;
+    }
+}
+
 // The BSD process table includes a start time even for processes whose resource
 // counters are restricted. Pair it with the PID before reusing an RSS estimate.
 struct ProcessId {

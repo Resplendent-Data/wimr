@@ -26,6 +26,9 @@ struct ProcessId {
 }
 
 unsafe extern "C" {
+    fn wimr_power_open() -> u32;
+    fn wimr_power_close(connection: u32);
+    fn wimr_watts(connection: u32) -> f32;
     fn wimr_processes(ids: *mut ProcessId, capacity: usize) -> usize;
     fn wimr_gpu(
         stats: *mut i32,
@@ -207,6 +210,7 @@ impl Previous {
 
 pub struct Sampler {
     host: u32,
+    power: u32,
     page_mb: f32,
     ns_per_tick: f64,
     last: Option<Instant>,
@@ -219,7 +223,10 @@ pub struct Sampler {
 
 impl Drop for Sampler {
     fn drop(&mut self) {
-        unsafe { mach_port_deallocate(mach_task_self(), self.host) };
+        unsafe {
+            wimr_power_close(self.power);
+            mach_port_deallocate(mach_task_self(), self.host);
+        }
     }
 }
 
@@ -229,6 +236,7 @@ impl Sampler {
         unsafe { mach_timebase_info(&mut scale) };
         Self {
             host: unsafe { mach_host_self() },
+            power: unsafe { wimr_power_open() },
             page_mb: unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as f32 / MIB,
             ns_per_tick: scale.numer as f64 / scale.denom as f64,
             last: None,
@@ -275,7 +283,9 @@ impl Sampler {
             ) == 0)
                 .then_some(swap.xsu_used as f32 / MIB)
         };
+        let watts = unsafe { wimr_watts(self.power) };
         let mut system = System {
+            watts: (watts.is_finite() && watts > 0.).then_some(watts),
             details: PlatformStats {
                 wired: vm.wire_count as f32 * self.page_mb,
                 compressed: vm.compressor_page_count as f32 * self.page_mb,

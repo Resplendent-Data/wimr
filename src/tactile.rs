@@ -81,6 +81,7 @@ impl Skin {
             Metric::Memory => self.primary,
             Metric::Cpu => rgb(if self.dark { 0xff9150 } else { 0xf2711c }),
             Metric::Gpu => rgb(if self.dark { 0x2ed3c0 } else { 0x0e9f8e }),
+            Metric::Power => self.gold,
         }
     }
 
