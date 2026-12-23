@@ -5,6 +5,7 @@ pub struct Usage {
     pub mb: f32,
     pub cpu: Option<f32>,
     pub gpu: Option<f32>,
+    pub cpu_watts: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -73,6 +74,7 @@ pub fn aggregate(readings: &[Arc<Reading>]) -> Usage {
         mb: total.mb + r.usage.mb,
         cpu: sum(total.cpu, r.usage.cpu),
         gpu: sum(total.gpu, r.usage.gpu),
+        cpu_watts: sum(total.cpu_watts, r.usage.cpu_watts),
     })
 }
 
@@ -81,10 +83,63 @@ pub struct System {
     pub usage: Usage,
     // Machine-wide power belongs to each snapshot, never to a process row.
     pub watts: Option<f32>,
+    pub app_power: bool,
+    pub battery: Option<Battery>,
     pub user: Option<f32>,
     pub system: Option<f32>,
     pub swap: Option<f32>,
     pub details: PlatformStats,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryState {
+    Charging,
+    Discharging,
+    Full,
+    Idle,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Battery {
+    pub percent: u8,
+    pub state: BatteryState,
+    pub watts: Option<f32>,
+    pub minutes: Option<u32>,
+    pub remaining_wh: Option<f32>,
+}
+
+impl Battery {
+    pub fn duration(wh: f32, watts: f32) -> Option<u32> {
+        let minutes = 60. * wh / watts;
+        (wh > 0. && watts > 0. && minutes.is_finite() && minutes < 65535.)
+            .then(|| minutes.round().max(1.) as u32)
+    }
+
+    pub fn new(
+        percent: f32,
+        state: BatteryState,
+        watts: Option<f32>,
+        energy: Option<(f32, f32)>, // remaining and full Wh
+    ) -> Option<Self> {
+        if !(0.0..=100.).contains(&percent) {
+            return None;
+        }
+        let watts = watts.filter(|w| w.is_finite() && *w > 0.);
+        let energy =
+            energy.filter(|&(now, full)| now >= 0. && full > 0. && full.is_finite() && now <= full);
+        let minutes = energy.zip(watts).and_then(|((now, full), w)| match state {
+            BatteryState::Charging => Self::duration(full - now, w),
+            BatteryState::Discharging => Self::duration(now, w),
+            _ => None,
+        });
+        Some(Self {
+            percent: percent.round() as u8,
+            state,
+            watts,
+            minutes,
+            remaining_wh: energy.map(|(now, _)| now),
+        })
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -198,6 +253,23 @@ mod tests {
     }
 
     #[test]
+    fn battery_estimates_use_net_flow_and_current_capacity() {
+        use BatteryState::*;
+        let estimate = |state, rate| {
+            Battery::new(25., state, rate, Some((15., 60.)))
+                .unwrap()
+                .minutes
+        };
+        assert_eq!(estimate(Charging, Some(30.)), Some(90));
+        assert_eq!(estimate(Discharging, Some(10.)), Some(90));
+        assert_eq!(estimate(Charging, Some(0.)), None);
+        assert_eq!(estimate(Discharging, None), None);
+        assert_eq!(estimate(Idle, Some(12.)), None);
+        assert_eq!(estimate(Full, Some(12.)), None);
+        assert_eq!(Battery::duration(1., 150.), Some(1));
+    }
+
+    #[test]
     fn share_only_identical_readings_of_the_same_process() {
         let process = || Arc::new(Process::new(7, 12, "Editor".into(), ""));
         let old = Arc::new(Reading {
@@ -243,6 +315,7 @@ mod tests {
         assert_eq!(process.group, "Browser");
         let usage = Usage {
             cpu: Some(0.),
+            cpu_watts: None,
             gpu: None,
             mb: 42.,
         };

@@ -68,7 +68,7 @@ impl Series {
             let span = (max - min).max(max * 0.012).max(8.);
             ((min - span * 0.55).max(0.), max + span * 0.32)
         } else if metric == Metric::Power {
-            (0., (max * 1.08).max(1.))
+            (0., (max * 1.08).max(0.01))
         } else {
             (0., (max / 10.).ceil().max(2.5) * 10.)
         };

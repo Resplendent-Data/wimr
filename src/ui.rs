@@ -1,5 +1,6 @@
 use crate::{
     charts::{self, Series},
+    model::{Battery, BatteryState, System},
     sampler::clock,
     state::{Metric, Row, Scope, Sort, State},
     tactile::{Skin, button, inset, rgb},
@@ -136,7 +137,84 @@ fn app_icon(s: &State, scope: &Scope, t: Skin) -> El {
     )
 }
 
-fn titlebar(s: &State, insets: ChromeInsets, t: Skin) -> El {
+fn duration(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m:02}m"),
+    }
+}
+
+fn battery_indicator(b: Battery, system: &System, t: Skin) -> El {
+    use BatteryState::*;
+    let mut status = match (b.state, b.minutes) {
+        (Charging, Some(m)) => format!("~{} to full", duration(m)),
+        (Discharging, Some(m)) => format!("~{} left", duration(m)),
+        (Charging, _) => "Charging".into(),
+        (Discharging, _) => "On battery".into(),
+        (Full, _) => "Full".into(),
+        (Idle, _) => "Not charging".into(),
+    };
+    let tint = match b.state {
+        Discharging if b.percent <= 15 => rgb(0xff926c),
+        Charging | Full => Metric::Gpu.lit(),
+        _ => Metric::Power.lit(),
+    };
+    let mut help = match b.watts {
+        Some(w) => format!(
+            "{w:.1} W {} the battery. Time varies with load and charging speed.",
+            if b.state == Charging { "into" } else { "from" }
+        ),
+        None => "Battery status reported by the system.".into(),
+    };
+    if b.state != Discharging
+        && let Some(minutes) = b
+            .remaining_wh
+            .zip(system.watts)
+            .and_then(|(wh, w)| Battery::duration(wh, w))
+    {
+        if b.state == Full {
+            status = format!("Full · ~{} unplugged", duration(minutes));
+        }
+        help.push_str(&format!(
+            " About {} on battery at the current system draw.",
+            duration(minutes)
+        ));
+    }
+    let gauge = row()
+        .center_y()
+        .gap(1.)
+        .child(
+            el().size(20., 11.)
+                .border(1., tint)
+                .radius(3.)
+                .padding(2.)
+                .child(
+                    el().h_full()
+                        .w_frac(b.percent as f32 / 100.)
+                        .radius(1.)
+                        .fill(tint),
+                ),
+        )
+        .child(el().size(2., 5.).radius(1.).fill(tint));
+    t.display(row().key("battery").h(28.).px(10.).center_y().gap(7.), 7.)
+        .child(gauge)
+        .child(label(format!("{}%", b.percent), 12., 650., tint))
+        .child(label(status, 12., 540., rgb(0xe0e0ef)))
+        .help(help)
+}
+
+fn with_battery(bar: El, s: &State, t: Skin) -> El {
+    if let Some(system) = s.current().map(|s| &s.system)
+        && let Some(battery) = system.battery
+    {
+        bar.child(battery_indicator(battery, system, t))
+    } else {
+        bar
+    }
+}
+
+fn titlebar(s: &State, insets: ChromeInsets, t: Skin, compact_scope: bool) -> El {
     let mut title = row()
         .key("titlebar")
         .h(TITLE_HEIGHT)
@@ -178,6 +256,9 @@ fn titlebar(s: &State, insets: ChromeInsets, t: Skin) -> El {
         title = title
             .child(logo(t).key("logo"))
             .child(space().key("spacer"));
+    }
+    if !compact_scope {
+        title = with_battery(title, s, t);
     }
     let mut ranges = t.tabs("ranges");
     for (seconds, name) in [(60, "1m"), (300, "5m"), (900, "15m"), (3600, "1h")] {
@@ -238,7 +319,11 @@ fn titlebar(s: &State, insets: ChromeInsets, t: Skin) -> El {
 fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
     let sample = s.current().unwrap();
     let system = &sample.system;
-    let scope = s.stack.last();
+    let scope = s
+        .stack
+        .last()
+        .filter(|_| metric != Metric::Power || system.app_power);
+    let app_power = metric == Metric::Power && scope.is_some();
     let compact = width < 225.;
     let value = metric.reading(sample, scope);
     let series = Series::new(s, metric, scope);
@@ -246,6 +331,9 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
         (Metric::Memory, Some(mb)) if mb >= 1024. => (MEMORY, "GB", format!("{:.1}", mb / 1024.)),
         (Metric::Memory, Some(mb)) => (MEMORY, "MB", format!("{mb:.1}")),
         (Metric::Memory, None) => (MEMORY, "", "—".into()),
+        (Metric::Power, Some(w)) if app_power && w < 1. => {
+            (POWER, "mW", format!("{:.0}", w * 1000.))
+        }
         (Metric::Power, Some(w)) => (POWER, "W", format!("{w:.1}")),
         (Metric::Power, None) => (POWER, "", "—".into()),
         _ => (
@@ -260,7 +348,13 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
                 if metric == Metric::Memory {
                     v.map_or("—".into(), memory)
                 } else if metric == Metric::Power {
-                    v.map_or("—".into(), |w| format!("{w:.1} W"))
+                    v.map_or("—".into(), |w| {
+                        if app_power && w < 1. {
+                            format!("{:.0} mW", w * 1000.)
+                        } else {
+                            format!("{w:.1} W")
+                        }
+                    })
                 } else {
                     pct(v)
                 }
@@ -327,6 +421,10 @@ fn summary(s: &State, metric: Metric, width: f32, t: Skin) -> El {
         }
     } else {
         let extra = match metric {
+            Metric::Power if app_power => {
+                heading = heading.help(CPU_POWER_HELP);
+                "CPU est.".into()
+            }
             #[cfg(target_os = "linux")]
             Metric::Power if system.details.battery_draw => {
                 heading = heading.help("Battery discharge in watts. Unavailable while charging.");
@@ -469,7 +567,7 @@ fn search(s: &State, t: Skin) -> El {
     field
 }
 
-fn toolbar(s: &State, t: Skin) -> El {
+fn toolbar(s: &State, t: Skin, compact_scope: bool) -> El {
     let mut bar = row()
         .key("toolbar")
         .h(58.)
@@ -496,6 +594,8 @@ fn toolbar(s: &State, t: Skin) -> El {
             ));
         }
         bar = bar.child(modes);
+    } else if compact_scope {
+        bar = with_battery(bar, s, t);
     }
     bar.child(search(s, t))
 }
@@ -509,20 +609,29 @@ struct Columns {
     ram: f32,
     rate: f32,
     history: f32,
+    app_power: bool,
 }
 
+const CPU_POWER_HELP: &str = "Estimated CPU power from process energy counters. Excludes GPU, display and other shared power. Groups sum available readings. — means unavailable.";
+
 impl Columns {
-    fn new(width: f32) -> Self {
+    fn new(width: f32, app_power: bool) -> Self {
         if width >= 980. {
             Self {
-                ram: 188.,
-                rate: 94.,
+                app_power,
+                ram: if app_power && width < 1040. {
+                    96.
+                } else {
+                    188.
+                },
+                rate: if app_power { 82. } else { 94. },
                 history: 135.,
             }
         } else {
             Self {
+                app_power,
                 ram: 96.,
-                rate: 76.,
+                rate: if app_power { 67. } else { 76. },
                 history: 114.,
             }
         }
@@ -581,7 +690,16 @@ fn header(s: &State, columns: Columns, t: Skin) -> El {
             columns.rate,
             "Reported GPU time per second. Work may overlap. A dash means no counter is available.",
         ),
+        (
+            "CPU W",
+            Sort::Usage(Metric::Power),
+            columns.rate,
+            CPU_POWER_HELP,
+        ),
     ] {
+        if sort == Sort::Usage(Metric::Power) && !columns.app_power {
+            continue;
+        }
         let active = sort == s.sort;
         let color = if active { t.accent } else { t.dim };
         let mut item = if width == 0. {
@@ -608,7 +726,11 @@ fn header(s: &State, columns: Columns, t: Skin) -> El {
     }
     header
         .child(cell(columns.history).child(t.engraved(label(
-            format!("{} history", s.trend.name()),
+            if s.trend == Metric::Power {
+                "CPU W history".into()
+            } else {
+                format!("{} history", s.trend.name())
+            },
             12.,
             550.,
             t.dim,
@@ -679,8 +801,25 @@ fn process_row(s: &State, index: usize, columns: Columns, t: Skin) -> El {
             13.,
             460.,
             if usage.gpu.is_some() { t.ink } else { t.hint },
-        )))
-        .child(cell(columns.history).child(charts::sparkline(s, scope, t)));
+        )));
+    if columns.app_power {
+        let value = match usage.cpu_watts {
+            None => "—".into(),
+            Some(w) if w > 0. && w < 0.01 => "<0.01".into(),
+            Some(w) => format!("{w:.2}"),
+        };
+        item = item.child(cell(columns.rate).child(label(
+            value,
+            13.,
+            500.,
+            if usage.cpu_watts.is_some() {
+                t.ink
+            } else {
+                t.hint
+            },
+        )));
+    }
+    item = item.child(cell(columns.history).child(charts::sparkline(s, scope, t)));
     if s.stack.last().is_none_or(|sc| sc.grouped) {
         let target = scope.clone();
         item = item
@@ -875,6 +1014,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.foreground(t.ink);
     cx.focus_ring(1., 0., t.accent);
     let width = cx.window_size().0;
+    let compact_scope = !s.stack.is_empty() && width < 980.;
     let root = t
         .grain(
             col()
@@ -884,7 +1024,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .fill(t.frame),
         )
-        .child(titlebar(s, cx.chrome_insets(), t));
+        .child(titlebar(s, cx.chrome_insets(), t, compact_scope));
     if s.current().is_none() {
         return root.child(el().key("loading").grow(1.).center().child(label(
             s.error.unwrap_or("Reading system counters…"),
@@ -899,7 +1039,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     for m in Metric::ALL {
         cards = cards.child(summary(s, m, card_width, t));
     }
-    let columns = Columns::new(width);
+    let columns = Columns::new(width, s.current().unwrap().system.app_power);
     let sheet = t
         .island()
         .key("sheet")
@@ -907,7 +1047,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.)
         .min_h(0.)
         .pb(8.)
-        .child(toolbar(s, t))
+        .child(toolbar(s, t, compact_scope))
         .child(t.seam())
         .child(header(s, columns, t))
         .child(t.seam())

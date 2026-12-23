@@ -175,6 +175,7 @@ impl Sampler {
             .map(|p| p.reading.process.clone())
             .unwrap_or_else(|| Arc::new(Process::new(pid, stat.start, name.into(), "")));
         let usage = Usage {
+            cpu_watts: None,
             mb: stat.pages as f32 * self.page_mb,
             cpu,
             gpu: None,
@@ -228,8 +229,7 @@ impl Sampler {
             }
         }
         self.gpu.sample(&mut system, &mut readings, now);
-        system.watts = self.power.watts();
-        system.details.battery_draw = matches!(self.power, power::Sensor::Batteries(_));
+        self.power.sample(&mut system);
         let mut next = HashMap::with_capacity(readings.len());
         let mut readings: Vec<_> = readings
             .into_iter()

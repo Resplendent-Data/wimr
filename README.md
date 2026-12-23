@@ -33,6 +33,7 @@ On Linux, `make install` installs the executable, desktop launcher and icon unde
 1. Pick **1m**, **5m**, **15m** or **1h**. Sort by **RAM Δ** to find the apps that gained the most memory since the first visible reading. **New** means there was no baseline for that row.
 2. Drag a chart or the bottom timeline to move all four readouts and the process list together. Use **←** and **→** to step through samples.
 3. Click an app to see its processes, then a process to isolate its history. Search by name or PID with **⌘F** on macOS or **Ctrl+F** on Linux.
+4. On supported Macs, sort by **CPU W** to find the apps using the most CPU power. Click a row to see its estimated CPU watts over time. Go back to the overview for total system power.
 
 ![WIMR paused at a CPU and GPU spike, with browser processes sorted by memory growth](docs/screenshots/history.png)
 
@@ -50,14 +51,15 @@ History stays in memory for the session: every second for five minutes, then one
 - **Memory:** Sizes use powers of 1024. Shared memory and kernel accounting mean rows may not add up to system use.
 - **CPU:** The top-level percentage covers all cores. In the table and app details, 100% means one fully busy core. Rates need two samples.
 - **GPU:** Driver support varies. `—` means no reading was available. Groups sum available counters. Work can overlap, so process percentages can exceed 100% and do not partition device utilization.
-- **Power:** The large number shows watts at the selected time. **Average** and **Peak** cover the visible time range. Power stays machine-wide when you inspect an app or PID. `—` means no reading was available. The sensor reading can differ from a meter at the wall.
+- **Power:** The large number shows watts at the selected time. **Average** and **Peak** cover the visible time range. **System** shows the machine's draw, which can differ from a meter at the wall. **CPU est.** shows CPU power for the selected app or PID. It excludes GPU, display and other shared power, so rows won't add up to the system total. `—` means no reading was available.
+- **Battery:** The battery indicator shows charge percentage and approximate time left or time to full. WIMR divides remaining energy or the energy needed to fill the battery by the current discharge or net charging rate. Estimates change with workload, battery health and charging taper. When plugged in, hover for estimated runtime if unplugged at the current system load. If the battery is idle or data is missing, WIMR shows the available status. Scrubbing shows the estimate at the selected time.
 - **History:** Graphs scale independently. Averages are time-weighted across continuous readings. Gaps indicate missing data. Hover the PID count for the number of unavailable processes.
 
 ### Linux
 
 - WIMR reads `/proc/stat`, `/proc/meminfo` and individual process stats. Used RAM is `MemTotal − MemAvailable`. Process rows show resident memory (RSS), which can count the same shared pages multiple times. The footer shows the 10-second average of time when at least one task stalled on memory, or available RAM if the kernel lacks pressure statistics.
 - The GPU panel uses the first DRM card exposing `gpu_busy_percent`, or the first NVIDIA GPU through the installed NVML driver library. VRAM appears when the driver reports it.
-- Power uses a system-labeled `hwmon` sensor if available. Otherwise, **Battery** shows discharge from system batteries using `power_now` or current × voltage. Charging and idle batteries alone provide no draw reading.
+- Power uses a system-labeled `hwmon` sensor if available. Otherwise, **Battery** shows discharge from system batteries using `power_now` or current × voltage. Charging and idle batteries alone provide no draw reading. Battery time uses `power_supply` energy or charge counters. Linux keeps the machine reading in app views because these sensors don't report per-process energy.
 - Process GPU usage comes from accessible [DRM client engine times](https://docs.kernel.org/gpu/drm-usage-stats.html) in `/proc/<pid>/fdinfo`. Newly opened handles can take a few seconds to appear. When device utilization is unavailable, **DRM estimate** shows the busiest engine's observed utilization across visible clients. Permissions and driver support can limit coverage even when the system GPU reading works.
 
 ### macOS
@@ -65,6 +67,8 @@ History stays in memory for the session: every second for five minutes, then one
 - The system memory estimate combines non-purgeable internal pages, wired pages and compressed storage. Rows use physical footprint. `~` marks totals that include restricted processes. Every ten seconds WIMR reads PID, resident memory (RSS) and cumulative CPU time in one `/bin/ps` scan. For restricted processes it holds the latest RSS and interval-average CPU between scans, checking PID and start time every second. Short-lived restricted processes can be missed. Direct counters still update every second.
 - Device, renderer and tiler utilization come from the first IOKit `IOAccelerator`. Rows show elapsed GPU time from each client's `AppUsage` counters per sampling interval.
 - Power uses the AppleSMC `PSTR` system sensor on supported Macs. The fallback is `PowerTelemetryData.SystemLoad` from `AppleSmartBattery`, which can update more slowly. Both measure system load separately from battery charging and work without `sudo`.
+- **CPU W** uses the change in `ri_energy_nj` from `proc_pid_rusage` divided by elapsed time. Groups sum the processes with available readings. Restricted processes and new PIDs without a baseline show `—`. Macs without process energy counters keep the system reading in app views.
+- Battery estimates use `AppleSmartBattery` capacity, voltage and current. WIMR can use system draw while discharging or fall back to a valid time estimate from macOS.
 
 ## Development
 

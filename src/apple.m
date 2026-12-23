@@ -1,6 +1,7 @@
 // Thin bridge for IOKit's dynamically typed properties and AppKit's icon service.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
+#import <libproc.h>
 #import <sys/sysctl.h>
 
 // AppleSMC user-client layout. Only query the type and read the PSTR
@@ -95,6 +96,56 @@ static NSDictionary *properties(io_registry_entry_t entry) {
     if (IORegistryEntryCreateCFProperties(entry, &result, kCFAllocatorDefault, 0) != KERN_SUCCESS)
         return nil;
     return CFBridgingRelease(result);
+}
+
+// v6 extends the same prefix as v0. Keep a single libproc call per PID,
+// including when access is denied. Older kernels may reject the flavor.
+bool wimr_usage(int pid, struct rusage_info_v0 *info, uint64_t *energy) {
+#ifdef RUSAGE_INFO_V6
+    struct rusage_info_v6 usage = {0};
+    if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&usage) == 0) {
+        memcpy(info, &usage, sizeof(*info));
+        *energy = usage.ri_energy_nj;
+        return true;
+    }
+    if (errno != EINVAL) return false;
+#endif
+    return proc_pid_rusage(pid, RUSAGE_INFO_V0, (rusage_info_t *)info) == 0;
+}
+
+// Read a consistent battery snapshot. On newer Macs the mAh fields live
+// inside BatteryData, while the top-level capacities are percentages.
+struct BatteryInfo {
+    int32_t percent, remaining, full, mv, ma, charging, charged, external, minutes;
+};
+
+bool wimr_battery(struct BatteryInfo *out) {
+    @autoreleasepool {
+        io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+        if (!service) return false;
+        NSDictionary *p = properties(service);
+        IOObjectRelease(service);
+        if (!p[@"CurrentCapacity"] || [p[@"MaxCapacity"] intValue] <= 0) return false;
+        NSDictionary *data = p[@"BatteryData"];
+        if (![data isKindOfClass:NSDictionary.class]) data = nil;
+        int max = [p[@"MaxCapacity"] intValue];
+        int current = [p[@"CurrentCapacity"] intValue];
+        out->percent = (int)lround(100. * current / max);
+        out->full = [data[@"AppleRawMaxCapacity"] ?: p[@"AppleRawMaxCapacity"] ?: data[@"FullChargeCapacity"] intValue];
+        NSNumber *remaining = data[@"AppleRawCurrentCapacity"] ?: p[@"AppleRawCurrentCapacity"] ?: data[@"RemainingCapacity"];
+        out->remaining = remaining ? remaining.intValue : (int)lround(out->full * out->percent / 100.);
+        if (!out->full && max > 100) {
+            out->full = max;
+            out->remaining = current;
+        }
+        out->mv = [p[@"Voltage"] intValue];
+        out->ma = [p[@"Amperage"] intValue] ?: [p[@"InstantAmperage"] intValue];
+        out->charging = [p[@"IsCharging"] boolValue];
+        out->charged = [p[@"FullyCharged"] boolValue];
+        out->external = [p[@"ExternalConnected"] boolValue];
+        out->minutes = [p[@"TimeRemaining"] intValue];
+        return true;
+    }
 }
 
 static int32_t number(NSDictionary *stats, NSString *name) {

@@ -1,6 +1,6 @@
 //! Fixed, synthetic readings for Rune's screenshot scenes. No live sampling.
 use super::{Machine, Process, Reading, Sort, State, Usage};
-use crate::model::{PlatformStats, Sample, System};
+use crate::model::{Battery, BatteryState, PlatformStats, Sample, System};
 use std::sync::Arc;
 
 pub fn overview(s: &mut State) {
@@ -79,6 +79,9 @@ pub fn overview(s: &mut State) {
                 0.
             };
             let usage = Usage {
+                cpu_watts: cfg!(target_os = "macos").then_some(
+                    0.034 * cpu * weight * load + if *growing { 4.2 * burst } else { 0. },
+                ),
                 mb: mb * weight * (1. + 0.035 * wave) + growth,
                 cpu: Some(cpu * weight * load + if *growing { 95. * burst } else { 0. }),
                 gpu: Some(gpu * weight * load + if *growing { 39. * burst } else { 0. }),
@@ -96,11 +99,19 @@ pub fn overview(s: &mut State) {
             time: (10 * 3600 + 40 * 60 + second) * 1000,
             system: System {
                 usage: Usage {
+                    cpu_watts: None,
                     mb,
                     cpu: Some(cpu),
                     gpu: Some(gpu),
                 },
                 user: Some(cpu * 0.8),
+                app_power: cfg!(target_os = "macos"),
+                battery: Battery::new(
+                    72.,
+                    BatteryState::Discharging,
+                    Some(29. + 8. * burst),
+                    Some((54., 75.)),
+                ),
                 watts: Some(7.5 + 0.53 * cpu + 0.29 * gpu + 1.6 * (t / 4.).cos()),
                 system: Some(cpu * 0.2),
                 swap: Some(0.),

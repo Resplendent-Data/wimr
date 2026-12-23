@@ -39,13 +39,13 @@ impl Metric {
             Self::Memory => Some(v.mb),
             Self::Cpu => v.cpu,
             Self::Gpu => v.gpu,
-            Self::Power => None,
+            Self::Power => v.cpu_watts,
         }
     }
 
     pub fn reading(self, sample: &Sample, scope: Option<&Scope>) -> Option<f32> {
         match (self, scope) {
-            (Self::Power, _) => sample.system.watts,
+            (Self::Power, None) => sample.system.watts,
             (_, Some(scope)) => self.value(scope.lookup(sample)?),
             (_, None) => self.value(sample.system.usage),
         }
@@ -485,6 +485,13 @@ mod tests {
                 ..Default::default()
             };
             sample.system.watts = (second != 0).then_some(10. * second as f32);
+            sample.system.app_power = true;
+            sample.system.battery = crate::model::Battery::new(
+                50.,
+                crate::model::BatteryState::Discharging,
+                Some(20.),
+                Some((30., 60.)),
+            );
             for (pid, name, mb, gpu) in [
                 (1, "App", 50., None),
                 (2, "App", 10., Some(0.)),
@@ -498,6 +505,7 @@ mod tests {
                     usage: Usage {
                         mb,
                         cpu: Some(5.),
+                        cpu_watts: (second != 0).then_some(second as f32 * pid as f32),
                         gpu,
                     },
                 }));
@@ -509,13 +517,17 @@ mod tests {
     }
 
     #[test]
-    fn power_chart_tracks_system_history_even_in_process_view() {
+    fn power_chart_tracks_app_energy_separately_from_system_history() {
         let mut state = fixture();
+        assert_eq!(
+            Metric::Power.reading(state.current().unwrap(), None),
+            Some(40.)
+        );
         state.stack.push(state.rows[0].scope.clone());
         state.rebuild();
         let series = crate::charts::Series::new(&state, Metric::Power, state.stack.last());
-        assert_eq!(series.peak, Some(40.));
-        assert_eq!(series.mean, Some(25.));
+        assert_eq!(series.peak, Some(12.));
+        assert_eq!(series.mean, Some(7.5));
         let mut rt = Runtime::new(state, crate::ui::view, (800., 530.), Env::new(true, 1.));
         rt.frame(0.);
         let [left, _, width, _] = rt.presented("card-Power").unwrap().0;
@@ -525,11 +537,11 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.016);
         let watts = |s: &State| Metric::Power.reading(s.current().unwrap(), s.stack.last());
-        assert_eq!(watts(&rt.state), Some(20.));
+        assert_eq!(watts(&rt.state), Some(6.));
         rt.state.select_sample(0);
         assert_eq!(watts(&rt.state), None);
         rt.state.toggle_live();
-        assert_eq!(watts(&rt.state), Some(40.));
+        assert_eq!(watts(&rt.state), Some(12.));
     }
 
     #[test]
@@ -572,6 +584,7 @@ mod tests {
             sample.system.usage = Usage {
                 mb: 8192. + t + 200. * (t / 35.).sin(),
                 cpu: Some(30. + 19. * (t / 22.).cos()),
+                cpu_watts: None,
                 gpu: Some((t / 50.).sin().abs() * 90.),
             };
             for p in &processes {
@@ -583,6 +596,7 @@ mod tests {
                     usage: Usage {
                         mb: 100. + t * (p.pid - 5) as f32 / 200.,
                         cpu: sample.system.usage.cpu,
+                        cpu_watts: None,
                         gpu: sample.system.usage.gpu,
                     },
                 }));
@@ -702,6 +716,10 @@ mod tests {
         assert_eq!(rt.state.rows[0].scope.name(), "Tool");
         tap(&mut rt, "By PID");
         assert_eq!(rt.state.rows.len(), 3);
+        tap(&mut rt, "sort-CPU W");
+        assert_eq!(rt.state.trend, Metric::Power);
+        assert_eq!(rt.state.rows[0].usage.cpu_watts, Some(12.));
+        tap(&mut rt, "sort-GPU");
         tap(&mut rt, "search");
         rt.key(KeyEvent {
             key: Key::Text("app".into()),

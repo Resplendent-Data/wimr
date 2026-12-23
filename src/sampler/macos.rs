@@ -1,6 +1,6 @@
 //! Read-only macOS counters. Only processes that deny libproc access use ps estimates.
 use super::Machine;
-use crate::model::{PlatformStats, Process, Reading, Sample, System, Usage};
+use crate::model::{Battery, BatteryState, PlatformStats, Process, Reading, Sample, System, Usage};
 use mach2::{
     mach_init::mach_host_self, mach_port::mach_port_deallocate, mach_time::mach_timebase_info,
     traps::mach_task_self,
@@ -25,7 +25,60 @@ struct ProcessId {
     start: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct BatteryInfo {
+    percent: i32,
+    remaining: i32,
+    full: i32,
+    mv: i32,
+    ma: i32,
+    charging: i32,
+    charged: i32,
+    external: i32,
+    minutes: i32,
+}
+
+impl BatteryInfo {
+    fn reading(&self, system_watts: Option<f32>) -> Option<Battery> {
+        use BatteryState::*;
+        let state = if self.ma < 0 || self.external == 0 {
+            Discharging
+        } else if self.charged != 0 {
+            Full
+        } else if self.charging != 0 {
+            Charging
+        } else {
+            Idle
+        };
+        // mAh × mV / 1e6 = Wh. Use actual battery current for net charge
+        // rate; adapter input also powers the rest of the machine.
+        let factor = self.mv as f32 / 1e6;
+        let watts = match state {
+            Charging if self.ma > 0 => Some(self.ma as f32 * factor),
+            Discharging if self.ma < 0 && self.mv > 0 => Some(-(self.ma as f32) * factor),
+            Discharging => system_watts,
+            _ => None,
+        };
+        let mut battery = Battery::new(
+            self.percent as f32,
+            state,
+            watts,
+            Some((self.remaining as f32 * factor, self.full as f32 * factor)),
+        )?;
+        if battery.minutes.is_none()
+            && matches!(state, Charging | Discharging)
+            && (1..65535).contains(&self.minutes)
+        {
+            battery.minutes = Some(self.minutes as u32);
+        }
+        Some(battery)
+    }
+}
+
 unsafe extern "C" {
+    fn wimr_usage(pid: i32, info: *mut libc::rusage_info_v0, energy: *mut u64) -> bool;
+    fn wimr_battery(info: *mut BatteryInfo) -> bool;
     fn wimr_power_open() -> u32;
     fn wimr_power_close(connection: u32);
     fn wimr_watts(connection: u32) -> f32;
@@ -168,6 +221,7 @@ fn gpu_rates(before: &Clients, after: &Clients, ns: f64) -> HashMap<i32, f32> {
 struct Previous {
     reading: Arc<Reading>,
     ticks: u64,
+    energy: u64,
     uuid: [u8; 16],
 }
 
@@ -190,7 +244,15 @@ impl Previous {
                     .checked_sub(self.ticks)
                     .zip(elapsed)
                     .map(|(delta, dt)| (delta as f64 * 100. / dt.as_nanos() as f64) as f32);
-                (ticks, Usage { mb, cpu, gpu })
+                (
+                    ticks,
+                    Usage {
+                        mb,
+                        cpu,
+                        gpu,
+                        cpu_watts: None,
+                    },
+                )
             }
             None => (self.ticks, self.reading.usage),
         };
@@ -203,9 +265,18 @@ impl Previous {
         Some(Self {
             reading,
             ticks,
+            energy: 0,
             uuid: [0; 16],
         })
     }
+}
+
+fn cpu_watts(previous: u64, energy: u64, ns: f64) -> Option<f32> {
+    // Zero lifetime energy is also returned by unsupported kernels.
+    if previous == 0 || ns <= 0. {
+        return None;
+    }
+    Some((energy.checked_sub(previous)? as f64 / ns) as f32)
 }
 
 pub struct Sampler {
@@ -284,8 +355,15 @@ impl Sampler {
                 .then_some(swap.xsu_used as f32 / MIB)
         };
         let watts = unsafe { wimr_watts(self.power) };
+        let watts = (watts.is_finite() && watts > 0.).then_some(watts);
+        let mut battery = BatteryInfo::default();
         let mut system = System {
-            watts: (watts.is_finite() && watts > 0.).then_some(watts),
+            watts,
+            battery: if unsafe { wimr_battery(&mut battery) } {
+                battery.reading(watts)
+            } else {
+                None
+            },
             details: PlatformStats {
                 wired: vm.wire_count as f32 * self.page_mb,
                 compressed: vm.compressor_page_count as f32 * self.page_mb,
@@ -353,9 +431,8 @@ impl Sampler {
         for &id in &self.ids[..count] {
             let pid = id.pid;
             let mut info: libc::rusage_info_v0 = unsafe { zeroed() };
-            if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, (&raw mut info).cast()) }
-                != 0
-            {
+            let mut energy = 0;
+            if !unsafe { wimr_usage(pid, &mut info, &mut energy) } {
                 if pid <= 0 {
                     continue;
                 }
@@ -376,9 +453,15 @@ impl Sampler {
                     Previous {
                         reading: Arc::new(Reading {
                             process: Arc::new(p),
-                            usage: Usage { mb, cpu: None, gpu },
+                            usage: Usage {
+                                mb,
+                                cpu: None,
+                                gpu,
+                                cpu_watts: None,
+                            },
                         }),
                         ticks,
+                        energy: 0,
                         uuid: [0; 16],
                     }
                 } else {
@@ -388,6 +471,7 @@ impl Sampler {
                 next.insert(pid, value);
                 continue;
             }
+            system.app_power |= energy > 0;
             let ticks = info.ri_user_time + info.ri_system_time;
             let start = info.ri_proc_start_abstime;
             let uuid = info.ri_uuid;
@@ -406,6 +490,9 @@ impl Sampler {
                 usage: Usage {
                     mb: info.ri_phys_footprint as f32 / MIB,
                     cpu,
+                    cpu_watts: prev
+                        .zip(elapsed)
+                        .and_then(|(p, ns)| cpu_watts(p.energy, energy, ns)),
                     gpu: gpu.get(&pid).copied(),
                 },
             }
@@ -416,6 +503,7 @@ impl Sampler {
                 Previous {
                     reading,
                     ticks,
+                    energy,
                     uuid,
                 },
             );
@@ -442,6 +530,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn process_energy_uses_elapsed_nanoseconds_and_rejects_resets() {
+        assert_eq!(cpu_watts(100, 3_000_000_100, 2e9), Some(1.5));
+        assert_eq!(cpu_watts(10, 10, 1e9), Some(0.));
+        assert_eq!(cpu_watts(10, 2, 1e9), None);
+        assert_eq!(cpu_watts(0, 0, 1e9), None);
+        assert_eq!(cpu_watts(1, 2, 0.), None);
+    }
+
+    #[test]
+    fn battery_uses_net_charge_and_can_fall_back_to_system_draw_on_battery() {
+        let mut b = BatteryInfo {
+            percent: 60,
+            remaining: 3000,
+            full: 5000,
+            mv: 12000,
+            ma: 1000,
+            charging: 1,
+            external: 1,
+            minutes: 65535,
+            ..Default::default()
+        };
+        assert_eq!(b.reading(Some(36.)).unwrap().minutes, Some(120));
+        b.charging = 0;
+        b.ma = 0;
+        assert_eq!(b.reading(Some(36.)).unwrap().minutes, None);
+        b.external = 0;
+        assert_eq!(b.reading(Some(36.)).unwrap().minutes, Some(60));
+        b.ma = -1500;
+        assert_eq!(b.reading(Some(36.)).unwrap().minutes, Some(120));
+    }
+
+    #[test]
     fn fallback_units_and_launch_identity() {
         let (pid, (cpu_ns, mb)) = parse_ps("  412  2048 124:06.52").unwrap();
         assert_eq!((pid, cpu_ns, mb), (412, 7_446_520_000_000, 2.));
@@ -457,6 +577,7 @@ mod tests {
                 },
             }),
             ticks: cpu_ns,
+            energy: 0,
             uuid: [0; 16],
         };
         let id = ProcessId { pid, start: 10 };
@@ -475,7 +596,8 @@ mod tests {
             Usage {
                 mb: 3.,
                 cpu: Some(20.),
-                gpu: Some(7.)
+                gpu: Some(7.),
+                cpu_watts: None,
             }
         );
         assert!(
