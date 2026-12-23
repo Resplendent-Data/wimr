@@ -1,8 +1,6 @@
 # WIMR · Where Is My RAM?
 
-WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**. Drag back to a spike in power draw, memory use, or CPU or GPU activity to see which apps and processes were active at that moment.
-
-This branch is an experimental rewrite in [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The compiler is pre-alpha. The [previous Rust build](https://github.com/Resplendent-Data/wimr/tree/3bcd820) remains available.
+WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**, written in [Blood](https://github.com/anomalyco/blood). Drag back to a spike in power draw, memory use, or CPU or GPU activity to see which apps and processes were active at that moment.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark.png">
@@ -13,7 +11,7 @@ This branch is an experimental rewrite in [Blood 0.0.19](https://github.com/anom
 
 ## Build and run
 
-Extract the [Blood 0.0.19 release](https://github.com/anomalyco/blood/releases/tag/v0.0.19) for your OS and CPU. Keep `blood`, `share` and `std-store` together. Put that directory on `PATH`, extract it under `target/blood-sdk/`, or pass `BLOOD=/absolute/path/to/blood` to Make. Verify with `blood --version` if using `PATH`.
+WIMR builds with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The compiler is pre-alpha. Extract the release for your OS and CPU and keep `blood`, `share` and `std-store` together. Put that directory on `PATH`, extract it under `target/blood-sdk/`, or pass `BLOOD=/absolute/path/to/blood` to Make. Verify with `blood --version` if using `PATH`.
 
 - **macOS:** Apple Silicon, macOS 15 or newer, Xcode Command Line Tools.
 - **Linux:** ARM64 or x86-64, Clang 19 or newer on `PATH` as `clang`, Make, pkg-config and GTK 3 development headers. For Debian/Ubuntu use `build-essential clang-19 pkg-config libgtk-3-dev fonts-dejavu-core` and, if needed, `export PATH=/usr/lib/llvm-19/bin:$PATH`. At runtime GTK 3 uses the session's Wayland or X11 backend.
@@ -21,7 +19,7 @@ Extract the [Blood 0.0.19 release](https://github.com/anomalyco/blood/releases/t
 Then run:
 
 ```sh
-git clone -b blood-port https://github.com/Resplendent-Data/wimr.git
+git clone https://github.com/Resplendent-Data/wimr.git
 cd wimr
 make run
 ```
@@ -74,7 +72,7 @@ History stays in memory for the session: every second for five minutes, then one
 
 ## Development
 
-[Blood](blood/) owns the event loop, counter deltas, aggregation, history, search, sorting, layout, charts and controls. Its [FFI service](blood/host.blood) exchanges flat records and drawing commands with the [native adapters](blood/native/). macOS uses Objective-C for AppKit, Core Graphics, Mach, IOKit and libproc. Linux uses C for procfs, sysfs, optional NVML and GTK/Cairo/Pango. Both render on the CPU. The build has no Rust or Rune dependency.
+The [Blood code](blood/) handles the event loop, counter deltas, aggregation, history, search, sorting, layout, charts and controls. Its [FFI service](blood/host.blood) exchanges flat records and drawing commands with the [native adapters](blood/native/). Both platforms render on the CPU. On macOS, the Objective-C adapter reads counters through Mach, IOKit and libproc and draws into an IOSurface for AppKit to display. On Linux, the C adapter uses procfs, sysfs, optional NVML and GTK/Cairo/Pango.
 
 - `make test` runs Blood check, tests, lint, a release build and a live counter check. macOS also checks changing frames, cached gradients, resizing and hiding on the AppKit layer. Linux runs native fixtures for procfs, DRM and power sensors.
 - `make screenshots` renders the current platform's README images at 2× using [synthetic readings](blood/preview.blood). No live process names are included.

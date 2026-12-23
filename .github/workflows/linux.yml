@@ -2,7 +2,7 @@ name: Linux
 
 on:
   push:
-    branches: [main, blood-port]
+    branches: [main]
   pull_request:
 
 permissions:
