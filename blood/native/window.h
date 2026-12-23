@@ -131,13 +131,16 @@ uint64_t wm_next(Event *out, size_t len) {
     while (!closed) {
         @autoreleasepool {
             uint64_t now=nanos(CLOCK_MONOTONIC);
+            uint64_t kind=pending;
             if (!deadline || now>=deadline) {
-                BOOL initial=!deadline;
                 deadline=now+1000000000;
-                if (initial || !pending) pending=1;
-                else { *out=input; return 1; }
-            }
-            if (pending) {
+                // Preserve a concurrent input event, but sample the current
+                // visibility before returning the tick. A stale visible flag
+                // would recreate a surface just released by the window.
+                kind=1;
+                if (pending==1) pending=0;
+            } else pending=0;
+            if (kind) {
                 input.w=window.contentView.bounds.size.width;
                 input.h=window.contentView.bounds.size.height;
                 input.focused=window.keyWindow;
@@ -145,8 +148,6 @@ uint64_t wm_next(Event *out, size_t len) {
                 input.dark=[[window.effectiveAppearance bestMatchFromAppearancesWithNames:
                     @[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
                 *out=input;
-                uint64_t kind=pending;
-                pending=0;
                 if (kind==2 && !input.visible) continue;
                 return kind;
             }
@@ -167,6 +168,7 @@ static NSString *decode(const uint8_t *s,size_t len) {
 }
 void wm_begin(void) {
     @autoreleasepool {
+        if (!input.visible) return;
         CGFloat scale=previewing?2:window.backingScaleFactor;
         NSInteger w=ceil(input.w*scale), h=ceil(input.h*scale);
         if (w<=0 || h<=0) return;

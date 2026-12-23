@@ -65,6 +65,13 @@ int main(void) {
                                                             object:window];
         [(MonitorView *)window.contentView windowDidChangeOcclusionState:hidden];
         assert(!frame && !window.contentView.layer.contents);
+        // An expired timer must not return the last visible event while
+        // the occlusion change is waiting to be dispatched.
+        deadline=1;
+        uint64_t kind=wm_next(&event,1);
+        assert(kind==1 && !event.visible);
+        wm_begin();
+        assert(!canvas && !drawing);
     }
     return 0;
 }
