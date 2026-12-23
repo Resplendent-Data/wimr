@@ -1,4 +1,5 @@
-#define _GNU_SOURCE
+// Stay on the pre-C23 scanf/strtoull ABI when building on glibc 2.38+.
+#define _DEFAULT_SOURCE
 #include "gtk.h"
 #include <dirent.h>
 #include <dlfcn.h>
