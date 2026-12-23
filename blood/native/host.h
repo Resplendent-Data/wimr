@@ -28,12 +28,12 @@ static uint64_t nanos(clockid_t clock) {
     clock_gettime(clock, &t);
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
-static Machine fresh(void) {
+static inline Machine fresh(void) {
     return (Machine){ .time=nanos(CLOCK_MONOTONIC), .wall=time(NULL),
         .gpu=-1, .render=-1, .tile=-1, .watts=-1, .percent=-1,
         .swap=-1, .pressure=-1 };
 }
-static size_t copy_text(const char *s, uint8_t *out, size_t cap) {
+static inline size_t copy_text(const char *s, uint8_t *out, size_t cap) {
     size_t n = strlen(s);
     if (n > cap) return 0;
     memcpy(out,s,n);

@@ -19,8 +19,18 @@ static char search[1024];
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isOpaque { return YES; }
 - (void)drawRect:(NSRect)rect {
-    if (image) [image drawInRect:self.bounds fromRect:NSZeroRect operation:NSCompositingOperationCopy
-                       fraction:1 respectFlipped:YES hints:nil];
+    if (!context) return;
+    // AppKit can cache the first draw of a reused NSBitmapImageRep. Take a
+    // fresh snapshot of the backing context for each presentation.
+    CGImageRef frame=CGBitmapContextCreateImage(context.CGContext);
+    if (!frame) return;
+    CGContextRef dst=NSGraphicsContext.currentContext.CGContext;
+    CGContextSaveGState(dst);
+    CGContextTranslateCTM(dst,0,NSHeight(self.bounds));
+    CGContextScaleCTM(dst,1,-1);
+    CGContextDrawImage(dst,self.bounds,frame);
+    CGContextRestoreGState(dst);
+    CGImageRelease(frame);
 }
 - (void)viewDidChangeEffectiveAppearance { pending=2; }
 - (void)windowDidResize:(NSNotification *)n { pending=2; }
@@ -183,7 +193,7 @@ void wm_end(void) {
                 r.origin.y=b.superview.isFlipped?22:b.superview.bounds.size.height-22-r.size.height;
                 b.frame=r;
             }
-            [window.contentView display];
+            [window.contentView setNeedsDisplay:YES];
         }
     }
 }

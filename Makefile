@@ -39,6 +39,13 @@ APP := dist/WIMR.app
 CONTENTS := $(APP)/Contents
 ICONSET := target/WIMR.iconset
 
+.PHONY: macos-test
+check: macos-test
+macos-test:
+	mkdir -p target
+	$(CC) -fobjc-arc -Wall -O2 blood/native/window_test.m -framework AppKit -o target/window-test
+	target/window-test
+
 app: target/WIMR.icns build
 	mkdir -p $(CONTENTS)/MacOS $(CONTENTS)/Resources
 	cp macos/Info.plist $(CONTENTS)/
