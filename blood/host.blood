@@ -1,0 +1,49 @@
+namespace wimr
+
+// Only flat records and borrowed, length-delimited byte spans cross the ABI.
+@repr(C) @derive(Copy, std.Default)
+priv struct Machine {
+    time: u64, wall: u64, user: u64, kernel: u64, total: u64
+    cores: u64, gpu_cores: u64, mac: u64, missing: u64
+    ram: f64, used: f64, a: f64, b: f64, swap: f64, pressure: f64
+    gpu: f64, render: f64, tile: f64, watts: f64
+    percent: f64, remaining: f64, capacity: f64, flow: f64
+    battery: u64, minutes: u64, source: u64
+}
+
+@repr(C) @derive(Copy, std.Default)
+priv struct Proc {
+    pid: u64, start: u64, cpu: u64, energy: u64, bytes: u64, stamp: u64, estimated: u64
+}
+
+@repr(C) @derive(Copy, std.Default)
+priv struct Client {
+    client: u64, pid: u64, busy: u64, engine: u64, capacity: u64
+}
+
+@repr(C) @derive(Copy, std.Default)
+priv struct Event {
+    w: f64, h: f64, x: f64, y: f64, scroll: f64
+    dark: u64, focused: u64, visible: u64, key: u64
+}
+
+priv extern service Host {
+    fn read(mut machine: [Machine], mut rows: [Proc]) -> u64 = "wm_read"
+    fn clients(mut entries: [Client]) -> u64 = "wm_clients"
+    fn string(kind: u64, pid: u64, mut out: [u8]) -> u64 = "wm_string"
+    fn open(preview: u64) -> u64 = "wm_open"
+    fn save(path: [u8]) -> u64 = "wm_save"
+    fn next(mut event: [Event]) -> u64 = "wm_next"
+    fn begin() = "wm_begin"
+    fn end() = "wm_end"
+    fn box(x: f64, y: f64, w: f64, h: f64, r: f64, top: u32, bottom: u32) = "wm_box"
+    fn text(x: f64, y: f64, w: f64, size: f64, flags: u64, color: u32, text: [u8]) = "wm_text"
+    fn line(x: f64, y: f64, xx: f64, yy: f64, width: f64, color: u32) = "wm_line"
+    fn icon(x: f64, y: f64, path: [u8]) = "wm_icon"
+}
+
+priv fn string(kind: u64, pid: u64) -> str needs { Host } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Host.string(kind, pid, mut buf)
+    std.text.from_utf8_slice(buf[0..n]) ?? ""
+}

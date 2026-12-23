@@ -1,5 +1,4 @@
-// Rune renders the window contents. Add the macOS frame at 2x without
-// the clearance guides included in Rune's diagnostic --chrome overlay.
+// The offscreen preview contains only the content view. Add macOS chrome at 2x.
 import AppKit
 
 for path in CommandLine.arguments.dropFirst() {
@@ -16,7 +15,7 @@ for path in CommandLine.arguments.dropFirst() {
     for (i, rgb) in [0xff5f57, 0xfebc2e, 0x28c840].enumerated() {
         NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
                 blue: CGFloat(rgb & 255) / 255, alpha: 1).setFill()
-        let rect = NSRect(x: CGFloat(40 + 46 * i), y: bounds.height - 72, width: 28, height: 28)
+        let rect = NSRect(x: CGFloat(40 + 40 * i), y: bounds.height - 72, width: 28, height: 28)
         NSBezierPath(ovalIn: rect).fill()
     }
     NSGraphicsContext.restoreGraphicsState()

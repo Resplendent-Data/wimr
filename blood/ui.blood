@@ -1,0 +1,222 @@
+namespace wimr
+
+priv const SPANS: [u64;4] = [60,300,900,3600]
+priv const TIMES: [str;4] = ["1m","5m","15m","1h"]
+priv const HEAD: [str;7] = ["Memory","CPU","GPU","CPU W","Name","PID","RAM Δ"]
+priv const COLS: [u64;7] = [NAME,PID,MEMORY,GROWTH,CPU,GPU,POWER]
+
+priv fn header(s:State,e:Event,t:Skin) needs { Host } {
+    let m=s.frames[current(s)].m
+    logo(if m.mac == 1 { 96.0 } else { 16.0 },14.0)
+    if m.percent >= 0.0 {
+        let x=e.w-505.0
+        glass(x,15.0,189.0,28.0,7.0)
+        box(x+10.0,24.0,19.0,10.0,2.0,LIT[3])
+        box(x+11.0,25.0,17.0,8.0,1.0,GLASS)
+        box(x+12.0,26.0,15.0*std.num.clamp(m.percent/100.0,0.0,1.0),6.0,1.0,LIT[3])
+        box(x+30.0,27.0,2.0,4.0,0.5,LIT[3])
+        text(x+38.0,29.0,40.0,12.0,8,LIT[3],"${fixed(m.percent,0)}%")
+        text(x+76.0,29.0,107.0,11.5,5,WHITE,battery(m))
+    }
+    box(e.w-306.0,12.0,186.0,34.0,10.0,t.well)
+    for i in 0..4u64 {
+        button(t,e.w-303.0+i.to_f64()*45.0,15.0,45.0,TIMES[i],s.seconds == SPANS[i])
+    }
+    let x=e.w-108.0
+    box(x,15.0,94.0,33.0,10.0,0x4520a4)
+    Host.box(x,13.0,94.0,32.0,10.0,0x926bff,0x6b43dc)
+    if s.selected == NONE {
+        box(x+15.0,26.0,6.0,6.0,3.0,0x68ffcc)
+        text(x+28.0,29.0,36.0,13.0,8,WHITE,"Live")
+        for j in 0..2u64 { box(x+67.0+j.to_f64()*5.0,24.0,2.0,10.0,0.5,WHITE) }
+    } else { text(x,29.0,94.0,13.0,10,WHITE,"Go live  ›") }
+}
+
+priv fn toolbar(s:State,e:Event,t:Skin) needs { Host } {
+    let x=e.w-236.0
+    let count=s.rows.len()
+    if s.scope == NONE {
+        text(28.0,322.0,98.0,18.0,8,t.ink,"Processes")
+        box(128.0,311.0,42.0,22.0,6.0,t.well)
+        text(128.0,322.0,42.0,12.0,6,t.dim,"$count")
+        box(x-161.0,305.0,150.0,34.0,10.0,t.well)
+        button(t,x-158.0,308.0,77.0,"Grouped",s.grouped)
+        button(t,x-80.0,308.0,66.0,"By PID",!s.grouped)
+    } else {
+        let id=s.sampler.names[s.scope]
+        panel(t,26.0,306.0,68.0,29.0,7.0)
+        text(26.0,321.0,68.0,13.0,6,t.ink,"‹  Back")
+        badge(t,s,s.scope,110.0,310.0)
+        let suffix=if id.group == s.scope { " · $count processes" } else { " · PID ${id.pid}" }
+        text(145.0,322.0,x-159.0,17.0,8,t.ink,"${id.name}$suffix")
+    }
+    box(x,305.0,220.0,34.0,9.0,if s.editing { t.accent } else { t.edge })
+    box(x+1.5,306.5,217.0,31.0,8.0,t.alt)
+    box(x+10.0,315.0,10.0,10.0,5.0,t.dim)
+    box(x+12.0,317.0,6.0,6.0,3.0,t.alt)
+    Host.line(x+18.0,323.0,x+23.0,328.0,1.8,t.dim)
+    let label=if s.editing { "${s.query}│" } else if s.query.is_empty() { "Search name or PID" } else { s.query.clone() }
+    text(x+30.0,322.0,141.0,12.5,0,t.dim,label)
+    panel(t,x+174.0,311.0,39.0,20.0,5.0)
+    let shortcut=if s.frames[0].m.mac == 1 { "⌘F" } else { "Ctrl F" }
+    text(x+174.0,321.0,39.0,10.0,6,t.dim,if s.query.is_empty() { shortcut } else { "×" })
+}
+
+// Right edges are shared by painting and hit testing. Leave the name
+// flexible and collapse the memory bar first when the window narrows.
+priv fn edges(e:Event,energy:bool) -> [f64;8] {
+    let end=e.w-if e.w < 940.0 { 130.0 } else { 176.0 }
+    let gpu=end-if energy { 79.0 } else { 0.0 }
+    let mem=gpu-244.0
+    let pid=mem-if e.w < 940.0 { 106.0 } else { 183.0 }
+    [18.0,pid-66.0,pid,mem,gpu-146.0,gpu-73.0,gpu,end]
+}
+
+priv fn columns(s:State,e:Event,t:Skin) needs { Host } {
+    let x=edges(e,s.frames[current(s)].energy)
+    Host.box(13.0,351.0,e.w-26.0,33.0,0.0,t.face,t.base)
+    for i in 0..7u64 {
+        if x[i+1] == x[i] { continue }
+        let k=COLS[i]
+        let title=if k == PID && grouped(s) { "PIDs" } else { HEAD[k].clone() }
+        if s.sort == k { title.push(if s.desc { " ↓" } else { " ↑" }) }
+        text(x[i]+4.0,367.0,x[i+1]-x[i]-9.0,12.0,if i == 0 { 4 } else { 5 },
+            if s.sort == k { t.accent } else { t.dim },title)
+    }
+    text(x[7],367.0,e.w-x[7]-22.0,11.5,6,t.dim,"${HEAD[s.trend]} history")
+}
+
+priv fn cell(row:Row,k:u64) -> str {
+    let p=row.point
+    if k == PID { return "${row.number}" }
+    if k == MEMORY {
+        let prefix=if row.estimated { "~" } else { "" }
+        return "$prefix${memory(p.mb.to_f64())}"
+    }
+    if k == POWER { return if p.watts < 0.0 { "—" } else { fixed(p.watts.to_f64(),2) } }
+    if k == GROWTH {
+        if row.new_pid { return "New" }
+        if row.delta == 0.0 { return "—" }
+        let sign=if row.delta < 0.0 { "−" } else { "+" }
+        return "$sign${memory(row.delta.to_f64().abs())}"
+    }
+    value_text(k,metric(p,k).to_f64())
+}
+
+priv fn visible(e:Event) -> u64 { ((e.h-433.0)/40.0).floor().to_u64() }
+
+priv fn limit_scroll(mut s:State,e:Event) {
+    s.scroll=std.num.clamp(s.scroll,0.0,std.num.max(0.0,s.rows.len().to_f64()-visible(e).to_f64()))
+}
+
+priv fn table(s:State,e:Event,t:Skin) needs { Host } {
+    box(12.0,296.0,e.w-24.0,e.h-338.0,14.0,t.edge)
+    box(13.0,293.0,e.w-26.0,e.h-338.0,14.0,t.sheet)
+    toolbar(s,e,t)
+    columns(s,e,t)
+    let x=edges(e,s.frames[current(s)].energy)
+    let peak=1.0f32
+    for r in s.rows { peak=std.num.max(peak,r.point.mb) }
+    if s.rows.is_empty() { text(16.0,413.0,e.w-32.0,14.0,6,t.dim,"No matching processes at this time") }
+    for j in 0..visible(e) {
+        let i=s.scroll.to_u64()+j
+        if i >= s.rows.len() { break }
+        let y=404.0+j.to_f64()*40.0
+        let r=s.rows[i]
+        let id=r.point.id
+        badge(t,s,id,29.0,y-12.0)
+        text(63.0,y,x[1]-67.0,13.5,4,t.ink,s.sampler.names[id].name)
+        for c in 1..7u64 {
+            if x[c+1] == x[c] { continue }
+            let k=COLS[c]
+            let color=if k == GROWTH && r.delta >= 100.0 { if t.dark { LIT[3] } else { 0x9b5c00u32 } } else { t.ink }
+            text(x[c]+2.0,y,x[c+1]-x[c]-7.0,12.5,if k == MEMORY { 5 } else { 1 },color,cell(r,k))
+        }
+        if e.w >= 940.0 {
+            box(x[2]+10.0,y-3.0,68.0,6.0,3.0,t.well)
+            box(x[2]+10.0,y-3.0,68.0*(r.point.mb/peak).to_f64(),6.0,3.0,t.accent)
+        }
+        let data=series(s,id,s.trend)
+        plot(s,data,x[7]+20.0,y-11.0,e.w-x[7]-73.0,22.0,t.accent,true)
+        if s.scope != id { text(e.w-42.0,y,16.0,18.0,6,t.dim,"›") }
+        box(26.0,y+19.0,e.w-52.0,0.7,0.0,t.well)
+    }
+    if s.rows.len() > visible(e) {
+        let h=visible(e).to_f64()*40.0
+        let height=std.num.max(18.0,h*visible(e).to_f64()/s.rows.len().to_f64())
+        let y=384.0+(h-height)*s.scroll/(s.rows.len()-visible(e)).to_f64()
+        box(e.w-21.0,y,4.0,height,2.0,t.edge)
+    }
+}
+
+priv fn footer(s:State,e:Event,t:Skin) needs { Host } {
+    let f=s.frames[current(s)]
+    let m=f.m
+    let y=e.h-22.0
+    let pressure=if m.mac == 1 {
+        if m.pressure < 0.0 { "—" } else if m.pressure >= 4.0 { "Critical" } else if m.pressure >= 2.0 { "High" } else { "Normal" }
+    } else if m.pressure >= 0.0 { "${fixed(m.pressure,1)}%" } else { "—" }
+    box(18.0,y-6.0,3.0,12.0,1.0,if m.pressure >= 2.0 { 0xf69344 } else { 0x19ae96 })
+    text(29.0,y,245.0,11.5,4,t.dim,"Pressure: $pressure   ·   Swap: ${memory(m.swap)}")
+    let pos=340.0+(e.w-616.0)*fraction(s,start(s),current(s))
+    text(276.0,y,60.0,11.5,6,t.dim,string(4,s.frames[start(s)].m.wall))
+    box(340.0,y-3.0,e.w-616.0,6.0,3.0,t.well)
+    box(340.0,y-3.0,pos-340.0,6.0,3.0,t.accent)
+    panel(t,pos-8.0,y-9.0,16.0,16.0,4.0)
+    text(pos-8.0,y,16.0,10.0,6,t.dim,"Ⅱ")
+    text(e.w-269.0,y,61.0,11.5,6,t.dim,string(4,m.wall))
+    let suffix=if m.missing > 0 { " · ${m.missing} missing" } else { "" }
+    let count="${f.points.len()} PIDs$suffix"
+    if m.missing == 0 { text(e.w-202.0,y,117.0,11.0,5,t.dim,s.chip) }
+    text(e.w-202.0,y,184.0,11.5,5,t.dim,count)
+}
+
+priv fn draw(s:State,e:Event) needs { Host } {
+    let t=skin(e.dark != 0)
+    Host.begin()
+    box(0.0,0.0,e.w,e.h,0.0,t.bg)
+    header(s,e,t)
+    for k in 0..4u64 { card(s,e,t,k) }
+    table(s,e,t)
+    footer(s,e,t)
+    Host.end()
+}
+
+priv fn pointer(mut s:State,e:Event,down:bool) {
+    let x=e.x
+    let y=e.y
+    if down {
+        s.drag=NONE
+        s.editing=false
+        if y >= 10.0 && y < 49.0 {
+            if x >= e.w-108.0 { key(mut s,1,"") }
+            else if x >= e.w-303.0 && x < e.w-123.0 {
+                s.seconds=SPANS[((x-e.w+303.0)/45.0).to_u64()]
+                if s.selected != NONE { s.selected=std.num.max(start(s),s.selected) }
+            }
+        } else if y >= 68.0 && y <= 220.0 && x >= 12.0 {
+            s.drag=std.num.min(3u64,((x-12.0)/(card_width(e)+10.0)).to_u64())
+        } else if y >= 293.0 && y < 351.0 {
+            if x >= e.w-236.0 {
+                s.editing=true
+                if x > e.w-62.0 { s.query=""; s.scroll=0.0 }
+            } else if s.scope != NONE && x < 100.0 { back(mut s) }
+            else if s.scope == NONE && x > e.w-397.0 && x < e.w-247.0 {
+                s.grouped=x < e.w-316.0
+                s.scroll=0.0
+            }
+        } else if y >= 351.0 && y < 384.0 {
+            let edges=edges(e,s.frames[current(s)].energy)
+            for i in 0..7u64 { if x >= edges[i] && x < edges[i+1] { sort_by(mut s,COLS[i]) } }
+        } else if y >= 384.0 && y < 384.0+visible(e).to_f64()*40.0 {
+            let i=s.scroll.to_u64()+((y-384.0)/40.0).to_u64()
+            if x > e.w-26.0 { s.drag=5 }
+            else if i < s.rows.len() { let id=s.rows[i].point.id; inspect(mut s,id) }
+        } else if y > e.h-42.0 && x >= 328.0 && x <= e.w-264.0 { s.drag=4 }
+    }
+    if s.drag < 4 {
+        let w=card_width(e)
+        select_time(mut s,(x-38.0-s.drag.to_f64()*(w+10.0))/(w-52.0))
+    } else if s.drag == 4 { select_time(mut s,(x-340.0)/(e.w-616.0)) }
+    else if s.drag == 5 { s.scroll=(y-384.0)/(visible(e).to_f64()*40.0)*s.rows.len().to_f64() }
+}

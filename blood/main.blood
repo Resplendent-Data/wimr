@@ -1,0 +1,53 @@
+namespace wimr
+
+priv fn tick(mut s:State) needs { Host } {
+    let f=collect(mut s.sampler)
+    if s.selected == NONE { record(mut s.frames,move f) }
+    else { record(mut s.pending,move f) }
+}
+
+priv fn run(args:Vec<str>) needs { Host, std.sys.Stdio } fails { std.sys.IoError } {
+    let s=State { sampler:sampler(),chip:string(0,0) }
+    if args.len() == 1 && args[0] == "--sample" {
+        tick(mut s)
+        rebuild(mut s)
+        let f=s.frames[0]
+        assert !f.points.is_empty() && f.m.ram > 0.0 && f.m.total > 0
+        std.sys.Stdio.write_out("${s.chip}: ${f.points.len()} processes, ${memory(f.m.used)}, ${value_text(POWER,f.m.watts)}\n")?
+        return
+    }
+    let snap=args.len() == 3 && args[0] == "--snapshot"
+    if Host.open(if snap { 1 } else { 0 }) == 0 {
+        std.sys.Stdio.write_out("WIMR needs a desktop display.\n")?
+        return
+    }
+    let events=Vec.filled<Event>(1,std.Default.default())
+    let ticks=0u64
+    loop {
+        let kind=Host.next(mut events)
+        if kind == 0 { break }
+        let e=events[0]
+        if snap {
+            preview(mut s,args[1] == "history",string(5,0) == "linux")
+            e.dark=if args[1] == "light" { 0 } else { 1 }
+        } else if kind == 1 {
+            tick(mut s)
+            ticks+=1
+            if ticks%300 == 0 { prune(mut s) }
+            if s.selected != NONE || e.visible == 0 || (ticks > 1 && e.focused == 0 && ticks%3 != 0) { continue }
+        } else if kind == 3 || kind == 4 { pointer(mut s,e,kind == 3) }
+        else if kind == 5 { s.scroll+=e.scroll/40.0 }
+        else if kind == 6 { key(mut s,e.key,string(3,0)) }
+        if s.frames.is_empty() { continue }
+        if kind != 5 { rebuild(mut s) }
+        limit_scroll(mut s,e)
+        draw(s,e)
+        if snap { assert Host.save(args[2]) == 1; break }
+    }
+}
+
+pub fn main() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Host } {
+        run(std.os.args())?
+    }
+}

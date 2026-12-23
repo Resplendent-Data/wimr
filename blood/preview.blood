@@ -1,0 +1,53 @@
+namespace wimr
+
+// Fixed data only. Screenshots never enumerate the host's running apps.
+priv fn preview(mut s:State,detail:bool,linux:bool) {
+    let apps:[str;10]=["Safari","Xcode","Photos","Maps","Mail","Music","Messages","Finder","Calendar","Preview"]
+    let tools:[str;10]=["Firefox","Code","GIMP","Inkscape","Thunderbird","Rhythmbox","Signal","Files","Terminal","Settings"]
+    let sizes:[f32;10]=[5100.0,3600.0,2130.0,1600.0,950.0,750.0,550.0,440.0,320.0,129.0]
+    let ids:Vec<u64>=[]
+    s.chip=if linux { "Ryzen 9 7900" } else { "Apple M4 Pro" }
+    for i in 0..10u64 {
+        let app=if linux { tools[i].clone() } else { apps[i].clone() }
+        let path=if linux { "" } else if i == 0 || i == 1 { "/Applications/$app.app/Contents/MacOS/$app" }
+            else if i == 7 { "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder" }
+            else { "/System/Applications/$app.app/Contents/MacOS/$app" }
+        let count=if i == 0 { 9u64 } else if i == 1 { 5u64 } else { 1u64 }
+        for j in 0..count {
+            let p:Proc=std.Default.default()
+            p.pid=3100+i*100+j*7
+            let name=if j == 0 || linux { app.clone() } else { "$app Web Content $j" }
+            ids.push(identify(mut s.sampler,p,move name,path))
+        }
+    }
+    for i in 0..=60u64 {
+        let t=i.to_f32()
+        let spike=std.num.max(0.0f32,1.0-(t-41.0).abs()/6.0)
+        let noise=(t*1.73).sin()*1.3+(t*0.72).sin()*1.8
+        let cpu=25.0+6.0*(t*0.17).sin()+noise+35.0*spike
+        let gpu=18.0+7.0*(t*0.29).sin()+noise+47.0*spike
+        let mb=26000.0+18.0*t+noise*46.0+120.0*(t*0.23).sin()
+        let watts=10.0+cpu*0.55+gpu*0.38
+        let m:Machine=std.Default.default()
+        m.wall=3840+i; m.time=(i+1)*1000000000
+        m.mac=if linux { 0 } else { 1 }
+        m.source=if linux { 1 } else { 0 }
+        m.cores=if linux { 12 } else { 14 }; m.gpu_cores=20
+        m.ram=49152.0; m.used=mb.to_f64(); m.a=if linux { m.ram-m.used } else { 4700.0 }; m.b=2220.0
+        m.watts=watts.to_f64(); m.battery=1; m.percent=72.0; m.remaining=56.0; m.capacity=78.0
+        m.render=if linux { 3124.0 } else { gpu.to_f64()*0.85 }
+        m.tile=if linux { 8192.0 } else { gpu.to_f64()*0.4 }
+        let f=Frame { m,total:Point { mb,cpu,gpu,watts },user:cpu*0.8,kernel:cpu*0.2,energy:!linux }
+        for j in 0..ids.len() {
+            let k=if j < 9 { 0u64 } else if j < 14 { 1u64 } else { j-12 }
+            let weight=if k == 0 { (9-j).to_f32()/45.0 } else if k == 1 { (14-j).to_f32()/15.0 } else { 1.0f32 }
+            let wave=(t*0.22+j.to_f32()).sin()
+            let extra=if j == 1 { t*14.0 } else { 12.0*wave+noise*3.0 }
+            let load=(if k == 1 { cpu*5.0 } else { cpu*2.5/(1.0+k.to_f32()) })*weight
+            f.points.push(Point { id:ids[j],mb:sizes[k]*weight+extra,cpu:load,gpu:gpu*weight/(1.0+k.to_f32()),
+                watts:if linux { -1.0 } else { load*0.034 } })
+        }
+        record(mut s.frames,move f)
+    }
+    if detail { s.scope=0; s.selected=41; sort_by(mut s,GROWTH) }
+}

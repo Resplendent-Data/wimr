@@ -2,7 +2,7 @@ name: Linux
 
 on:
   push:
-    branches: [main]
+    branches: [main, blood-port]
   pull_request:
 
 permissions:
@@ -20,17 +20,32 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb1 libx11-6 \
-            libfontconfig1 fonts-dejavu-core xvfb xauth xdotool desktop-file-utils
-      - name: Check formatting, lint and test live counters
-        run: make test
+            clang-19 libgtk-3-dev pkg-config fonts-dejavu-core xvfb xauth xdotool desktop-file-utils
+      - name: Install Blood 0.0.19
+        run: |
+          mkdir -p target/blood-sdk
+          curl -fLsS --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o target/blood.tgz
+          echo '1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  target/blood.tgz' | sha256sum -c -
+          tar -xzf target/blood.tgz -C target/blood-sdk
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - name: Check, lint, test live counters and build
+        run: make test app screenshots
       - name: Check launcher and open a live X11 window
         run: |
           desktop-file-validate linux/app.wimr.monitor.desktop
-          cargo build --locked
           xvfb-run -a sh -eu -c '
-            ./target/debug/wimr &
+            ./dist/wimr &
             pid=$!
             trap "kill $pid 2>/dev/null || true" EXIT
-            timeout 20s xdotool search --all --sync --onlyvisible --pid "$pid" --name "^WIMR$"
+            id=$(timeout 20s xdotool search --all --sync --onlyvisible --pid "$pid" --name "^WIMR$")
+            xdotool windowfocus "$id" key ctrl+f type wimr
+            xdotool key Escape space Left Right space
+            xdotool mousemove --window "$id" 90 407 click 1 key Escape ctrl+q
+            wait "$pid"
           '
+      - name: Package Linux binary
+        run: tar czf WIMR-linux-x86_64.tar.gz README.md linux/app.wimr.monitor.desktop macos/WIMR.svg -C dist wimr
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: WIMR-linux-x86_64
+          path: WIMR-linux-x86_64.tar.gz

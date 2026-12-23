@@ -1,0 +1,154 @@
+namespace wimr
+
+priv fn fixture() -> State {
+    let s=State { sampler:sampler(),chip:"Fixture" }
+    preview(mut s,false,false)
+    rebuild(mut s)
+    move s
+}
+
+priv fn sample_at(sec:u64,power:f32) -> Frame {
+    let m:Machine=std.Default.default()
+    m.time=sec*1000000000
+    Frame { m,total:Point { watts:power } }
+}
+
+test "CPU uses one core and energy uses elapsed nanoseconds" {
+    let a:Proc=std.Default.default()
+    a.stamp=100; a.cpu=20; a.energy=10
+    let b=a
+    b.stamp=300; b.cpu=320; b.energy=410; b.bytes=1048576
+    let old=Baseline { raw:a,point:Point { id:42 } }
+    let p=reading(b,old,8.0)
+    assert p.id == 42 && p.cpu == 150.0 && p.watts == 2.0 && p.mb == 1.0 && p.gpu == 8.0
+    b.energy=9
+    assert reading(b,old,-1.0).watts < 0.0
+    a.energy=0
+    assert reading(b,Baseline { raw:a,point:Point {} },-1.0).watts < 0.0
+    assert rate(10,11,0,1.0) < 0.0
+}
+
+test "restricted CPU is held until the next ps refresh" {
+    let a:Proc=std.Default.default()
+    a.estimated=1; a.stamp=20
+    let old=Baseline { raw:a,point:Point { cpu:6.0 } }
+    assert reading(a,old,-1.0).cpu == 6.0
+}
+
+test "battery time uses net charging rate and remaining energy" {
+    let m:Machine=std.Default.default()
+    m.remaining=20.0; m.capacity=50.0; m.watts=40.0; m.battery=1; m.flow= -10.0
+    assert battery(m) == "~2h left"
+    m.battery=2; m.flow=12.0
+    assert battery(m) == "~2h 30m to full"
+    m.battery=3; m.remaining=50.0; m.flow=0.0
+    assert battery(m) == "Full · ~1h 15m unplugged"
+    m.watts= -1.0
+    assert battery(m) == "Full"
+    m.battery=4
+    assert battery(m) == "Not charging"
+}
+
+test "bundle groups keep helper processes and distinguish PID reuse" {
+    let s=sampler()
+    let p:Proc=std.Default.default()
+    p.pid=15
+    let id=identify(mut s,p,"Helper","/A.app/Contents/B.app/Contents/Helper")
+    let other=identify(mut s,p,"A","/A.app/Contents/A")
+    let group=s.names[id].group
+    assert s.names[group].name == "A" && s.names[other].group == group && id != other
+    let f=sample_at(1,20.0)
+    f.points.push(Point { id,mb:10.0,cpu:3.0 })
+    f.points.push(Point { id:other,mb:20.0,watts:2.0 })
+    let sum=lookup(f,s.names,group) ?? Point {}
+    assert sum.mb == 30.0 && sum.watts == 2.0 && sum.gpu < 0.0 && sum.cpu == 3.0
+    assert (lookup(f,s.names,id) ?? Point {}).mb == 10.0
+}
+
+test "one hour retained with every recent second and ten second buckets" {
+    let frames:Vec<Frame>=[]
+    for i in 0..=4000u64 { record(mut frames,sample_at(i,1.0)) }
+    assert frames.len() == 631
+    assert frames[0].m.time == 400000000000
+    assert frames[330].m.time == 3700000000000
+    assert frames[331].m.time == 3701000000000
+}
+
+test "weighted chart skips missing data and sleep gaps" {
+    let s=State { sampler:sampler(),chip:"" }
+    record(mut s.frames,sample_at(1,10.0))
+    record(mut s.frames,sample_at(2,30.0))
+    record(mut s.frames,sample_at(4,40.0))
+    record(mut s.frames,sample_at(5,-1.0))
+    record(mut s.frames,sample_at(6,10.0))
+    record(mut s.frames,sample_at(20,50.0))
+    let data=series(s,NONE,POWER)
+    assert data.mean == 30.0 && data.peak == 50.0
+}
+
+test "pause holds the visible range and resumes in time order" {
+    let s=fixture()
+    key(mut s,1,"")
+    record(mut s.pending,sample_at(62,30.0))
+    record(mut s.pending,sample_at(63,40.0))
+    assert current(s) == 60
+    select_time(mut s,0.5)
+    assert current(s) == 30
+    key(mut s,3,"")
+    assert current(s) == 29
+    key(mut s,4,"")
+    assert current(s) == 30
+    key(mut s,2,"")
+    assert s.selected == NONE && current(s) == 62 && s.pending.is_empty()
+    assert start(s) == 2
+}
+
+test "click group, sort by growth, drill down and return" {
+    let s=fixture()
+    let e:Event=std.Default.default()
+    e.w=1080.0; e.h=760.0; e.x=85.0; e.y=402.0
+    assert s.rows.len() == 10
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.rows.len() == 9 && s.scope == 0
+    sort_by(mut s,GROWTH)
+    rebuild(mut s)
+    assert s.rows[0].delta > 800.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.rows.len() == 1 && s.parent == 0
+    back(mut s)
+    assert s.scope == 0
+    back(mut s)
+    assert grouped(s)
+}
+
+test "search by PID, fold case and delete a UTF-8 character" {
+    let s=fixture()
+    key(mut s,5,"")
+    key(mut s,8,"SaFaRiλ")
+    key(mut s,6,"")
+    rebuild(mut s)
+    assert s.rows.len() == 1 && s.rows[0].number == 9
+    key(mut s,7,"")
+    key(mut s,8,"3107")
+    s.grouped=false
+    rebuild(mut s)
+    assert s.rows.len() == 1 && s.rows[0].number == 3107
+}
+
+test "catalog reuses expired slots without losing paused data" {
+    let s=fixture()
+    let p:Proc=std.Default.default()
+    let id=identify(mut s.sampler,p,"Gone","")
+    prune(mut s)
+    assert s.sampler.free.len() == 2
+    let next=identify(mut s.sampler,p,"New","")
+    assert s.sampler.names[next].group == id
+    let f=sample_at(63,1.0)
+    f.points.push(Point { id:next,mb:20.0 })
+    record(mut s.pending,move f)
+    prune(mut s)
+    assert s.sampler.free.is_empty()
+    assert (lookup(s.pending[0],s.sampler.names,id) ?? Point {}).mb == 20.0
+}

@@ -1,0 +1,203 @@
+namespace wimr
+
+priv const NONE: u64 = std.u64.MAX
+priv const MEMORY: u64 = 0
+priv const CPU: u64 = 1
+priv const GPU: u64 = 2
+priv const POWER: u64 = 3
+priv const NAME: u64 = 4
+priv const PID: u64 = 5
+priv const GROWTH: u64 = 6
+
+@derive(Copy)
+priv struct Row {
+    point: Point
+    number: u64
+    estimated: bool
+    delta: f32 = 0.0
+    new_pid: bool = true
+}
+
+priv struct State {
+    sampler: Sampler
+    chip: str
+    frames: Vec<Frame> = []
+    pending: Vec<Frame> = []
+    selected: u64 = NONE
+    seconds: u64 = 60
+    scope: u64 = NONE
+    parent: u64 = NONE
+    grouped: bool = true
+    sort: u64 = MEMORY
+    desc: bool = true
+    trend: u64 = MEMORY
+    query: str = ""
+    editing: bool = false
+    scroll: f64 = 0.0
+    drag: u64 = NONE
+    rows: Vec<Row> = []
+}
+
+priv fn current(s: State) -> u64 {
+    if s.selected == NONE { s.frames.len()-1 } else { s.selected }
+}
+
+priv fn start(s: State) -> u64 {
+    let end = s.frames[s.frames.len()-1].m.time
+    let i = 0u64
+    while end-s.frames[i].m.time > s.seconds*1000000000 { i += 1 }
+    i
+}
+
+priv fn metric(p: Point, k: u64) -> f32 {
+    match k { 0 => p.mb, 1 => p.cpu, 2 => p.gpu, _ => p.watts }
+}
+
+priv fn grouped(s: State) -> bool { s.grouped && s.scope == NONE }
+
+priv fn compare(names: Vec<Identity>, a: Row, b: Row, sort: u64, desc: bool) -> Ordering {
+    let na = names[a.point.id].name
+    let nb = names[b.point.id].name
+    let ord = std.Ordering.Equal
+    if sort == NAME { ord = std.text.cmp(na,nb) }
+    else if sort == PID { ord = a.number.cmp(b.number) }
+    else {
+        let x = if sort == GROWTH { a.delta } else { metric(a.point,sort) }
+        let y = if sort == GROWTH { b.delta } else { metric(b.point,sort) }
+        let ax = if sort == GROWTH { a.new_pid } else { x < 0.0 }
+        let bx = if sort == GROWTH { b.new_pid } else { y < 0.0 }
+        if ax != bx { return if ax { .Greater } else { .Less } }
+        if x < y { ord = .Less } else if x > y { ord = .Greater }
+    }
+    if ord is .Equal {
+        if na == nb { return a.point.id.cmp(b.point.id) }
+        return std.text.cmp(na,nb)
+    }
+    if !desc { return ord }
+    if ord is .Greater { .Less } else { .Greater }
+}
+
+priv fn rebuild(mut s: State) {
+    let names = s.sampler.names
+    let f = s.frames[current(s)]
+    let base = s.frames[start(s)]
+    let groups = grouped(s)
+    let q = std.text.lower(s.query.trim())
+    let rows: Vec<Row> = Vec.with_capacity(f.points.len())
+    let i = 0u64
+    while i < f.points.len() {
+        let p = f.points[i]
+        let g = names[p.id].group
+        i += 1
+        if s.scope != NONE && s.scope != g && s.scope != p.id { continue }
+        let matches = q.is_empty() || names[p.id].search.contains(q)
+        let row = Row { point: p, number: names[p.id].pid, estimated: names[p.id].estimated }
+        if groups {
+            row.point.id = g
+            row.number = 1
+            matches = matches || names[g].search.contains(q)
+            while i < f.points.len() && names[f.points[i].id].group == g {
+                let other = f.points[i]
+                combine(mut row.point,other)
+                row.number += 1
+                row.estimated = row.estimated || names[other.id].estimated
+                matches = matches || names[other.id].search.contains(q)
+                i += 1
+            }
+        }
+        if !matches { continue }
+        if lookup(base,names,row.point.id) is .Some(old) {
+            row.delta = row.point.mb-old.mb
+            row.new_pid = false
+        }
+        rows.push(row)
+    }
+    rows.sort_unstable_by { a,b => compare(names,a,b,s.sort,s.desc) }
+    s.rows = move rows
+}
+
+priv fn resume(mut s: State) {
+    s.selected = NONE
+    if s.pending.is_empty() { return }
+    let tail=std.mem.take(mut s.pending)
+    for f in move tail { record(mut s.frames, move f) }
+}
+
+// IDs must remain stable while any snapshot (including a paused window)
+// still refers to them. Drop expired strings and recycle slots in batches.
+priv fn prune(mut s:State) {
+    let used=Vec.filled<bool>(s.sampler.names.len(),false)
+    for f in s.frames { for p in f.points { used[p.id]=true } }
+    for f in s.pending { for p in f.points { used[p.id]=true } }
+    if s.scope != NONE { used[s.scope]=true }
+    for i in 0..used.len() {
+        if used[i] { used[s.sampler.names[i].group]=true }
+    }
+    for i in 0..used.len() {
+        let entry=s.sampler.names[i]
+        if used[i] || entry.group == NONE { continue }
+        if entry.group == i {
+            let key=if entry.path.is_empty() { entry.name.clone() } else { entry.path.clone() }
+            let _=s.sampler.groups.remove(key)
+        }
+        s.sampler.names[i]=Identity { name:"",path:"",search:"",pid:0,group:NONE,estimated:false }
+        s.sampler.free.push(i)
+    }
+}
+
+priv fn select_time(mut s: State, fraction: f64) {
+    let first = start(s)
+    let last = s.frames.len()-1
+    let a = s.frames[first].m.time
+    let b = s.frames[last].m.time
+    let target = a + ((b-a).to_f64()*std.num.clamp(fraction,0.0,1.0)).to_u64()
+    let i = first
+    while i < last && (s.frames[i].m.time+s.frames[i+1].m.time)/2 < target { i += 1 }
+    s.selected = i
+}
+
+priv fn back(mut s: State) {
+    s.scope = s.parent
+    s.parent = NONE
+    s.query = ""
+    s.scroll = 0.0
+}
+
+priv fn key(mut s: State, code: u64, text: str) {
+    if code == 2 {
+        if s.editing || !s.query.is_empty() { s.editing = false; s.query = "" }
+        else if s.selected != NONE { resume(mut s) }
+        else { back(mut s) }
+    } else if code == 5 { s.editing = true }
+    else if s.editing {
+        if code == 6 && !s.query.is_empty() {
+            let n = s.query.floor_char_boundary(s.query.len()-1)
+            s.query = s.query[..n].clone()
+        } else if code == 7 { s.query = "" }
+        else if code == 9 { s.editing = false }
+        else if s.query.len() < 256 { s.query.push(text) }
+        s.scroll = 0.0
+    } else if code == 1 {
+        if s.selected == NONE { s.selected = current(s) } else { resume(mut s) }
+    } else if code == 3 || code == 4 {
+        let i = current(s)
+        if code == 3 && i > start(s) { s.selected = i-1 }
+        else if code == 4 && i+1 < s.frames.len() { s.selected = i+1 }
+    }
+}
+
+priv fn sort_by(mut s: State, col: u64) {
+    s.desc = if s.sort == col { !s.desc } else { col != NAME }
+    s.sort = col
+    if col <= POWER { s.trend = col }
+    if col == GROWTH { s.trend = MEMORY }
+    s.scroll = 0.0
+}
+
+priv fn inspect(mut s: State, id: u64) {
+    if s.scope != NONE && s.sampler.names[s.scope].group != s.scope { return }
+    s.parent = s.scope
+    s.scope = id
+    s.scroll = 0.0
+    s.query = ""
+}

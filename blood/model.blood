@@ -1,0 +1,217 @@
+namespace wimr
+
+// Process names and paths are interned outside the history. A point stores
+// one catalog index and four numbers. A negative rate means no measurement.
+priv struct Identity {
+    name: str, path: str, search: str
+    pid: u64, group: u64, estimated: bool
+}
+
+@derive(Copy)
+priv struct Point {
+    id: u64 = 0
+    mb: f32 = 0.0
+    cpu: f32 = -1.0
+    gpu: f32 = -1.0
+    watts: f32 = -1.0
+}
+
+@derive(Copy)
+priv struct Baseline { raw: Proc, point: Point }
+
+priv struct Frame {
+    m: Machine
+    total: Point
+    user: f32 = -1.0
+    kernel: f32 = -1.0
+    energy: bool = false
+    points: Vec<Point> = []
+}
+
+priv struct Sampler {
+    names: Vec<Identity> = []
+    free: Vec<u64> = []
+    groups: Map<str,u64> = Map.new()
+    previous: Map<u64,Baseline> = Map.new()
+    clients: Map<u64,Client> = Map.new()
+    last: Machine
+    raw: Vec<Proc>
+    gpu: Vec<Client>
+}
+
+priv fn sampler() -> Sampler {
+    Sampler { last: std.Default.default(),
+        raw: Vec.filled<Proc>(2048, std.Default.default()),
+        gpu: Vec.filled<Client>(512, std.Default.default()) }
+}
+
+priv fn leaf(path: str) -> str {
+    let i = std.text.rfind(path, "/") ?? path.len()
+    if i == path.len() { path.clone() } else { path[i+1..].clone() }
+}
+
+priv fn store(mut s: Sampler, move entry: Identity) -> u64 {
+    let id=s.free.pop() ?? s.names.len()
+    if id == s.names.len() { s.names.push(move entry) }
+    else { s.names[id]=move entry }
+    id
+}
+
+priv fn identify(mut s: Sampler, p: Proc, move name: str, path: str) -> u64 {
+    let end = path.find(".app/") ?? path.len()
+    let bundle = if end == path.len() { "" } else { path[..end+4].clone() }
+    if (name.is_empty() || name.len() >= 30) && !path.is_empty() { name = leaf(path) }
+    if name.is_empty() { name = if p.pid == 0 { "kernel_task" } else { "Process ${p.pid}" } }
+    let key = if bundle.is_empty() { name.clone() } else { bundle.clone() }
+    let group = s.groups.lookup(key) ?? NONE
+    if group == NONE {
+        let title = if bundle.is_empty() { name.clone() } else { leaf(path[..end].clone()) }
+        let search = std.text.lower(title)
+        group=store(mut s,Identity { name: move title, path: bundle.clone(), search: move search,
+            pid: 0, group, estimated: false })
+        s.names[group].group=group
+        s.groups.insert(move key, group)
+    }
+    let search = "${std.text.lower(name)} ${p.pid}"
+    store(mut s,Identity { name: move name, path: move bundle, search: move search,
+        pid: p.pid, group, estimated: p.estimated != 0 })
+}
+
+priv fn rate(a: u64, b: u64, dt: u64, scale: f64) -> f32 {
+    if dt == 0 || b < a { return -1.0 }
+    ((b-a).to_f64() * scale / dt.to_f64()).to_f32()
+}
+
+priv fn reading(p: Proc, old: Baseline, gpu: f32) -> Point {
+    let q = old.raw
+    let point = Point { id: old.point.id, mb: (p.bytes.to_f64()/1048576.0).to_f32(), gpu }
+    if p.stamp > q.stamp && q.stamp > 0 {
+        point.cpu = rate(q.cpu, p.cpu, p.stamp-q.stamp, 100.0)
+        if q.energy > 0 { point.watts = rate(q.energy, p.energy, p.stamp-q.stamp, 1.0) }
+    } else if p.estimated != 0 { point.cpu = old.point.cpu }
+    point
+}
+
+priv fn collect(mut s: Sampler) -> Frame needs { Host } {
+    let sys = Vec.filled<Machine>(1, std.Default.default())
+    let count = Host.read(mut sys, mut s.raw)
+    while count > s.raw.len() {
+        s.raw = Vec.filled<Proc>(count * 2, std.Default.default())
+        count = Host.read(mut sys, mut s.raw)
+    }
+    let m = sys[0]
+    let frame = Frame { m, total: Point { mb: m.used.to_f32(), gpu: m.gpu.to_f32(), watts: m.watts.to_f32() } }
+    if s.last.total > 0 && m.total > s.last.total {
+        let dt = m.total - s.last.total
+        frame.user = rate(s.last.user,m.user,dt,100.0)
+        frame.kernel = rate(s.last.kernel,m.kernel,dt,100.0)
+        if frame.user >= 0.0 && frame.kernel >= 0.0 {
+            frame.total.cpu = std.num.min(100.0f32,frame.user + frame.kernel)
+        }
+    }
+    let n = Host.clients(mut s.gpu)
+    if n > s.gpu.len() {
+        s.gpu = Vec.filled<Client>(n, std.Default.default())
+        n = Host.clients(mut s.gpu)
+    }
+    let next: Map<u64,Client> = Map.new()
+    let loads: Map<u64,f32> = Map.new()
+    let engines: Map<u64,f32> = Map.new()
+    let peak: f32 = -1.0
+    for i in 0..n {
+        let c = s.gpu[i]
+        if next.contains(c.client) { continue }
+        if s.clients.lookup(c.client) is .Some(old) {
+            if old.pid == c.pid && m.time > s.last.time {
+                c.busy = std.num.max(old.busy,c.busy)
+                let pct = rate(old.busy,c.busy,m.time-s.last.time,100.0)
+                let value = (loads.lookup(c.pid) ?? 0.0f32) + pct
+                loads.insert(c.pid,value)
+                let engine = (engines.lookup(c.engine) ?? 0.0f32) + pct/std.num.max(1u64,c.capacity).to_f32()
+                engines.insert(c.engine,engine)
+                peak = std.num.max(peak,engine)
+            }
+        }
+        next.insert(c.client,c)
+    }
+    if m.mac == 0 && m.gpu < 0.0 && peak >= 0.0 {
+        frame.total.gpu = std.num.min(100.0f32,peak)
+    }
+    s.clients = move next
+    let prev: Map<u64,Baseline> = Map.new()
+    frame.points = Vec.with_capacity<Point>(count)
+    for i in 0..count {
+        let p = s.raw[i]
+        let old = s.previous.lookup(p.pid) ?? Baseline { raw: std.Default.default(), point: Point {} }
+        if old.raw.stamp == 0 || old.raw.start != p.start || old.raw.estimated != p.estimated {
+            let id = identify(mut s, p, string(1,p.pid), string(2,p.pid))
+            old = Baseline { raw: std.Default.default(), point: Point { id } }
+        }
+        let load=if old.raw.stamp == 0 { -1.0f32 } else { loads.lookup(p.pid) ?? -1.0f32 }
+        let point = reading(p,old,load)
+        frame.energy = frame.energy || p.energy > 0
+        frame.points.push(point)
+        prev.insert(p.pid,Baseline { raw: p, point })
+    }
+    s.previous = move prev
+    s.last = m
+    order(mut frame,s.names)
+    move frame
+}
+
+priv fn order(mut frame: Frame, names: Vec<Identity>) {
+    frame.points.sort_unstable_by { a,b =>
+        let ga = names[a.id].group
+        let gb = names[b.id].group
+        if ga == gb { a.id.cmp(b.id) } else { ga.cmp(gb) }
+    }
+}
+
+priv fn add(a: f32, b: f32) -> f32 {
+    if a < 0.0 { b } else if b < 0.0 { a } else { a + b }
+}
+
+priv fn combine(mut point: Point, r: Point) {
+    point.mb += r.mb
+    point.cpu = add(point.cpu,r.cpu)
+    point.gpu = add(point.gpu,r.gpu)
+    point.watts = add(point.watts,r.watts)
+}
+
+priv fn lookup(frame: Frame, names: Vec<Identity>, id: u64) -> Option<Point> {
+    let group = names[id].group
+    let lo = 0u64
+    let hi = frame.points.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        let k = frame.points[mid].id
+        let g = names[k].group
+        if g < group || (id != group && g == group && k < id) { lo = mid+1 } else { hi = mid }
+    }
+    if lo == frame.points.len() { return .None }
+    let p = frame.points[lo]
+    if group != id { return if p.id == id { .Some(p) } else { .None } }
+    if names[p.id].group != group { return .None }
+    let sum = Point { id }
+    while lo < frame.points.len() && names[frame.points[lo].id].group == group {
+        combine(mut sum,frame.points[lo])
+        lo += 1
+    }
+    .Some(sum)
+}
+
+// One-second snapshots for five minutes; one sample per ten-second bucket
+// for the rest of the hour. The tail can grow while a frozen view is open.
+priv fn record(mut frames: Vec<Frame>, move frame: Frame) {
+    let now = frame.m.time
+    if !frames.is_empty() && now <= frames[frames.len()-1].m.time { frames.clear() }
+    let bucket = std.u64.MAX
+    frames.retain { f =>
+        let age = now - f.m.time
+        let b = f.m.time / 10000000000
+        let keep = age <= 300000000000 || (age <= 3600000000000 && b != bucket)
+        bucket = b
+        keep
+    }
+    frames.push(move frame)
+}

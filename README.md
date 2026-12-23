@@ -2,6 +2,8 @@
 
 WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**. Drag back to a spike in power draw, memory use, or CPU or GPU activity to see which apps and processes were active at that moment.
 
+This branch is an experimental rewrite in [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The compiler is pre-alpha. The [previous Rust build](https://github.com/Resplendent-Data/wimr/tree/3bcd820) remains available.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark.png">
   <img src="docs/screenshots/light.png" alt="WIMR showing one minute of memory, CPU, GPU and power history above a list of apps sorted by memory use">
@@ -11,20 +13,20 @@ WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**.
 
 ## Build and run
 
-Install [Rust stable](https://rustup.rs/) and the tools for your platform:
+Extract the [Blood 0.0.19 release](https://github.com/anomalyco/blood/releases/tag/v0.0.19) for your OS and CPU. Keep `blood`, `share` and `std-store` together. Put that directory on `PATH`, extract it under `target/blood-sdk/`, or pass `BLOOD=/absolute/path/to/blood` to Make. Verify with `blood --version` if using `PATH`.
 
-- **macOS:** Xcode Command Line Tools.
-- **Linux:** GCC or Clang, Make, Git, system fonts and a Wayland or X11 desktop. On Debian/Ubuntu, install `build-essential git libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libxcb1 libx11-6 libfontconfig1 fonts-dejavu-core` if needed. X11 requires `libxkbcommon-x11-0` at runtime.
+- **macOS:** Apple Silicon, macOS 15 or newer, Xcode Command Line Tools.
+- **Linux:** ARM64 or x86-64, Clang 19 or newer on `PATH` as `clang`, Make, pkg-config and GTK 3 development headers. For Debian/Ubuntu use `build-essential clang-19 pkg-config libgtk-3-dev fonts-dejavu-core` and, if needed, `export PATH=/usr/lib/llvm-19/bin:$PATH`. At runtime GTK 3 uses the session's Wayland or X11 backend.
 
 Then run:
 
 ```sh
-git clone https://github.com/Resplendent-Data/wimr.git
+git clone -b blood-port https://github.com/Resplendent-Data/wimr.git
 cd wimr
 make run
 ```
 
-`make run` builds and opens `dist/wimr` on Linux or the ad-hoc signed `dist/WIMR.app` on macOS. Use `make app` to build without launching. The first build downloads dependencies. WIMR is read-only and runs without administrator access.
+`make run` builds and opens `dist/wimr` on Linux or the ad-hoc signed `dist/WIMR.app` on macOS. Use `make app` to build without launching. WIMR is read-only and runs without administrator access. For a quick check without opening a window, run `target/wimr --sample` after building.
 
 On Linux, `make install` installs the executable, desktop launcher and icon under `~/.local`. Make sure `~/.local/bin` is on your desktop session's `PATH`. Packagers can set `PREFIX` and `DESTDIR`.
 
@@ -43,7 +45,7 @@ In this example, one browser renderer accounts for most of the memory growth. So
 
 WIMR samples once per second, even while paused or hidden. The live window refreshes every second in focus and every three seconds when another window has focus. Display updates stop when the system reports the window is hidden.
 
-History stays in memory for the session: every second for five minutes, then one snapshot every ten seconds up to an hour. Unchanged process readings share storage. Short peaks between older snapshots may be missed. Quitting clears history.
+History stays in memory for the session: every second for five minutes, then one snapshot every ten seconds up to an hour. Snapshots share process names and paths. Pausing keeps the displayed history and collects a separate rolling hour until you resume. Short peaks between older snapshots may be missed. Quitting clears history.
 
 ## Reading the counters
 
@@ -52,12 +54,12 @@ History stays in memory for the session: every second for five minutes, then one
 - **CPU:** The top-level percentage covers all cores. In the table and app details, 100% means one fully busy core. Rates need two samples.
 - **GPU:** Driver support varies. `—` means no reading was available. Groups sum available counters. Work can overlap, so process percentages can exceed 100% and do not partition device utilization.
 - **Power:** The large number shows watts at the selected time. **Average** and **Peak** cover the visible time range. **System** shows the machine's draw, which can differ from a meter at the wall. **CPU est.** shows CPU power for the selected app or PID. It excludes GPU, display and other shared power, so rows won't add up to the system total. `—` means no reading was available.
-- **Battery:** The battery indicator shows charge percentage and approximate time left or time to full. WIMR divides remaining energy or the energy needed to fill the battery by the current discharge or net charging rate. Estimates change with workload, battery health and charging taper. When plugged in, hover for estimated runtime if unplugged at the current system load. If the battery is idle or data is missing, WIMR shows the available status. Scrubbing shows the estimate at the selected time.
-- **History:** Graphs scale independently. Averages are time-weighted across continuous readings. Gaps indicate missing data. Hover the PID count for the number of unavailable processes.
+- **Battery:** The battery indicator shows charge percentage and approximate time left or time to full. WIMR divides remaining energy or the energy needed to fill the battery by the current discharge or net charging rate. Estimates change with workload, battery health and charging taper. At full charge, the indicator estimates unplugged runtime at the current system load when available. If the battery is idle or data is missing, WIMR shows the available status. Scrubbing shows the estimate at the selected time.
+- **History:** Graphs scale independently. Averages are time-weighted across continuous readings. Gaps indicate missing data. The PID count includes a separate count of unavailable processes when known.
 
 ### Linux
 
-- WIMR reads `/proc/stat`, `/proc/meminfo` and individual process stats. Used RAM is `MemTotal − MemAvailable`. Process rows show resident memory (RSS), which can count the same shared pages multiple times. The footer shows the 10-second average of time when at least one task stalled on memory, or available RAM if the kernel lacks pressure statistics.
+- WIMR reads `/proc/stat`, `/proc/meminfo` and individual process stats. Used RAM is `MemTotal − MemAvailable`. Process rows show resident memory (RSS), which can count the same shared pages multiple times. The footer shows the 10-second average of time when at least one task stalled on memory, if the kernel reports it.
 - The GPU panel uses the first DRM card exposing `gpu_busy_percent`, or the first NVIDIA GPU through the installed NVML driver library. VRAM appears when the driver reports it.
 - Power uses a system-labeled `hwmon` sensor if available. Otherwise, **Battery** shows discharge from system batteries using `power_now` or current × voltage. Charging and idle batteries alone provide no draw reading. Battery time uses `power_supply` energy or charge counters. Linux keeps the machine reading in app views because these sensors don't report per-process energy.
 - Process GPU usage comes from accessible [DRM client engine times](https://docs.kernel.org/gpu/drm-usage-stats.html) in `/proc/<pid>/fdinfo`. Newly opened handles can take a few seconds to appear. When device utilization is unavailable, **DRM estimate** shows the busiest engine's observed utilization across visible clients. Permissions and driver support can limit coverage even when the system GPU reading works.
@@ -72,7 +74,8 @@ History stays in memory for the session: every second for five minutes, then one
 
 ## Development
 
-Rust handles sampling, history and the interface. [Rune](https://github.com/anomalyco/rune) provides the native window and CPU renderer. Only macOS builds use the Objective-C bridge for IOKit counters, process IDs and app icons. Linux uses process initials.
+[Blood](blood/) owns the event loop, counter deltas, aggregation, history, search, sorting, layout, charts and controls. Its [FFI service](blood/host.blood) exchanges flat records and drawing commands with the [native adapters](blood/native/). macOS uses Objective-C for AppKit, Core Graphics, Mach, IOKit and libproc. Linux uses C for procfs, sysfs, optional NVML and GTK/Cairo/Pango. Both render on the CPU. The build has no Rust or Rune dependency.
 
-- `make test` runs formatting checks, Clippy and the tests, including a live counter check.
-- `make screenshots` renders the current platform's README images at 2× using Rune's `tooling` feature and fixed readings.
+- `make test` runs Blood check, tests, lint, a release build and a live counter check. Linux also runs native fixtures for procfs, DRM and power sensors.
+- `make screenshots` renders the current platform's README images at 2× using [synthetic readings](blood/preview.blood). No live process names are included.
+- Run Blood commands inside `blood/`. On Linux, run `make blood/lib/libwimr.a` from the repository root first to build the GTK adapter with the distribution's include paths.

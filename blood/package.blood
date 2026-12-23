@@ -1,0 +1,17 @@
+Package {
+    name: "wimr"
+    version: "0.2.0"
+    entry: "wimr.main"
+    ffi: Ffi {
+        symbols: ["wm_*"]
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "IOKit"]
+        }
+        linux: Link {
+            lib_dirs: ["lib"]
+            libs: ["wimr", "dl", "m", "gtk-3", "gdk-3", "glib-2.0", "gobject-2.0", "cairo", "pango-1.0", "pangocairo-1.0"]
+        }
+    }
+}

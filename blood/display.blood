@@ -1,0 +1,153 @@
+namespace wimr
+
+priv fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64(mut s,x,decimals)
+    move s
+}
+
+priv fn memory(mb: f64) -> str {
+    if mb < 0.0 { "—" } else if mb >= 1024.0 { "${fixed(mb/1024.0,2)} GB" }
+    else if mb < 1.0 { "${fixed(mb*1024.0,0)} KB" } else { "${fixed(mb,1)} MB" }
+}
+
+priv fn unit(k: u64, value: f64) -> str {
+    if k == MEMORY { return if value >= 1024.0 { "GB" } else { "MB" } }
+    if k == POWER { return if value < 1.0 { "mW" } else { "W" } }
+    "%"
+}
+
+priv fn number(k: u64, value: f64) -> str {
+    if value < 0.0 { return "—" }
+    if k == MEMORY && value >= 1024.0 { return fixed(value/1024.0,1) }
+    if k == POWER && value < 1.0 { return fixed(value*1000.0,0) }
+    fixed(value,1)
+}
+
+priv fn value_text(k: u64, value: f64) -> str {
+    if value < 0.0 { return "—" }
+    let suffix = unit(k,value)
+    let gap = if suffix == "%" { "" } else { " " }
+    "${number(k,value)}$gap$suffix"
+}
+
+priv fn duration(minutes: u64) -> str {
+    let h = minutes/60
+    let m = minutes%60
+    if h == 0 { return "${m}m" }
+    if m == 0 { return "${h}h" }
+    let pad = if m < 10 { "0" } else { "" }
+    "${h}h $pad${m}m"
+}
+
+// flow is signed at the battery. Adapter input includes the system load.
+priv fn battery(m: Machine) -> str {
+    let full = m.battery == 3
+    let charging = m.battery == 2
+    if m.battery == 4 { return "Not charging" }
+    let energy = if charging { m.capacity - m.remaining } else { m.remaining }
+    let watts = if charging { m.flow } else if m.flow < 0.0 { -m.flow } else { m.watts }
+    let minutes = if full { 0u64 } else { m.minutes }
+    if watts > 0.0 && energy > 0.0 && energy <= m.capacity {
+        let eta = energy*60.0/watts
+        if eta < 65535.0 { minutes = std.num.max(1u64,eta.round().to_u64()) }
+    }
+    if minutes == 0 {
+        return if full { "Full" } else if charging { "Charging" } else { "On battery" }
+    }
+    let t = duration(minutes)
+    if full { "Full · ~$t unplugged" } else if charging { "~$t to full" } else { "~$t left" }
+}
+
+@derive(Copy)
+priv struct Skin {
+    dark: bool, bg: u32, face: u32, lip: u32, base: u32, edge: u32
+    well: u32, ink: u32, dim: u32, accent: u32, sheet: u32, alt: u32
+}
+
+priv fn skin(dark: bool) -> Skin {
+    if dark {
+        Skin { dark, bg:0x1c1d32, face:0x292b42, lip:0x3f4159, base:0x22243b,
+            edge:0x0d0e20, well:0x111226, ink:0xf5f5ff, dim:0xbfc1d8, accent:0xbea3ff,
+            sheet:0x17182f, alt:0x1d1e36 }
+    } else {
+        Skin { dark, bg:0xebecf4, face:0xf9faff, lip:0xffffff, base:0xe1e3ef,
+            edge:0xc4c6d6, well:0xdfe1ee, ink:0x171932, dim:0x565a79, accent:0x6841d6,
+            sheet:0xffffff, alt:0xf8f8fc }
+    }
+}
+
+priv const LIT: [u32; 4] = [0xb99aff,0xffac74,0x50dfce,0xffda67]
+priv const LABELS: [str; 4] = ["MEMORY","CPU","GPU","POWER"]
+priv const WHITE: u32 = 0xf4f4ff
+priv const MUTED: u32 = 0xbfc0d7
+priv const GLASS: u32 = 0x0c0d20
+
+priv fn box(x:f64,y:f64,w:f64,h:f64,r:f64,c:u32) needs { Host } {
+    if w > 0.0 && h > 0.0 { Host.box(x,y,w,h,r,c,c) }
+}
+
+priv fn panel(t:Skin,x:f64,y:f64,w:f64,h:f64,r:f64) needs { Host } {
+    box(x,y+3.0,w,h,r,t.edge)
+    box(x,y,w,h,r,t.lip)
+    Host.box(x+1.0,y+1.0,w-2.0,h-2.0,r-1.0,t.face,t.base)
+}
+
+priv fn glass(x:f64,y:f64,w:f64,h:f64,r:f64) needs { Host } {
+    box(x,y,w,h,r,0x060714)
+    Host.box(x+1.0,y+2.0,w-2.0,h-3.0,r-1.0,0x16172c,GLASS)
+}
+
+// Flags: right = 1, center = 2, semibold = 4, bold = 8.
+priv fn text(x:f64,y:f64,w:f64,size:f64,flags:u64,c:u32,s:str) needs { Host } {
+    if w > 0.0 { Host.text(x,y,w,size,flags,c,s) }
+}
+
+priv fn button(t:Skin,x:f64,y:f64,w:f64,label:str,active:bool) needs { Host } {
+    if active { panel(t,x,y,w,28.0,6.0) }
+    text(x,y+14.0,w,12.0,6,if active { t.ink } else { t.dim },label)
+}
+
+priv fn badge(t:Skin,s:State,id:u64,x:f64,y:f64) needs { Host } {
+    let name = s.sampler.names[id]
+    if !name.path.is_empty() { Host.icon(x,y,name.path); return }
+    glass(x,y,24.0,24.0,6.0)
+    let n = name.name.floor_char_boundary(std.num.min(1u64,name.name.len()))
+    text(x,y+12.0,24.0,12.0,10,LIT[id%3],if n == 0 { "•" } else { name.name[..n].clone() })
+}
+
+priv fn logo(x:f64,y:f64) needs { Host } {
+    glass(x,y,30.0,30.0,8.0)
+    for i in 0..4u64 {
+        let a = x+6.0+i.to_f64()*4.5
+        let b = if i%2 == 0 { 9.0 } else { 21.0 }
+        Host.line(a,y+b,a+4.5,y+30.0-b,3.4,0xbf9aff)
+    }
+}
+
+priv fn symbol(k:u64,x:f64,y:f64) needs { Host } {
+    let c = LIT[k]
+    if k == POWER {
+        let xs: [f64;7] = [10.0,1.0,8.0,6.0,15.0,8.0,10.0]
+        let ys: [f64;7] = [0.0,10.0,10.0,17.0,6.0,6.0,0.0]
+        for i in 0..6u64 { Host.line(x+xs[i],y+ys[i],x+xs[i+1],y+ys[i+1],1.4,c) }
+    } else if k == GPU {
+        for i in 0..3u64 {
+            let a = y+4.0+i.to_f64()*4.0
+            Host.line(x,a,x+8.0,a+4.0,1.5,c)
+            Host.line(x+8.0,a+4.0,x+16.0,a,1.5,c)
+        }
+        Host.line(x,y+4.0,x+8.0,y,1.5,c)
+        Host.line(x+8.0,y,x+16.0,y+4.0,1.5,c)
+    } else {
+        let a = if k == MEMORY { 0.0 } else { 2.0 }
+        box(x+a,y+4.0-a,16.0-2.0*a,8.0+2.0*a,2.0,c)
+        box(x+a+1.5,y+5.5-a,13.0-2.0*a,5.0+2.0*a,1.0,GLASS)
+        for i in 0..3u64 {
+            let xx = x+3.0+4.0*i.to_f64()
+            box(xx,y+6.5,1.5,3.0,0.0,c)
+            box(xx,y+11.0+a,1.5,3.0,0.0,c)
+            if k == CPU { box(xx,y,1.5,3.0,0.0,c) }
+        }
+    }
+}

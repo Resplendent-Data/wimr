@@ -1,11 +1,25 @@
-.PHONY: app run test screenshots
-TARGET := $(or $(CARGO_TARGET_DIR),target)
-SNAP := TZ=UTC cargo run --quiet --locked --features tooling -- --scale 2
+.PHONY: app run test screenshots check build
+BLOOD ?= $(if $(wildcard target/blood-sdk/blood),$(CURDIR)/target/blood-sdk/blood,blood)
+SNAP := TZ=UTC target/wimr --snapshot
+.DEFAULT_GOAL := app
 
 ifeq ($(shell uname -s),Linux)
-app:
-	cargo build --release --locked
-	install -Dm755 "$(TARGET)/release/wimr" dist/wimr
+NATIVE := blood/lib/libwimr.a
+# GTK's generated headers live in platform-specific lib directories.
+$(NATIVE): blood/native/linux.c blood/native/gtk.h blood/native/host.h
+	mkdir -p blood/lib
+	$(CC) -std=gnu11 -Wall -O2 -fPIC $$(pkg-config --cflags gtk+-3.0) -c $< -o blood/lib/linux.o
+	$(AR) rcs $@ blood/lib/linux.o
+
+.PHONY: linux-test
+check: linux-test
+linux-test:
+	mkdir -p target
+	$(CC) -std=gnu11 -Wall -O2 blood/native/linux_test.c $$(pkg-config --cflags --libs gtk+-3.0) -ldl -lm -o target/linux-test
+	@dir=$$(mktemp -d) && trap 'rm -rf "$$dir"' EXIT && target/linux-test "$$dir"
+
+app: build
+	install -Dm755 target/wimr dist/wimr
 
 run: app
 	./dist/wimr
@@ -17,20 +31,19 @@ install: app
 	install -Dm644 linux/app.wimr.monitor.desktop "$(DESTDIR)$(PREFIX)/share/applications/app.wimr.monitor.desktop"
 	install -Dm644 macos/WIMR.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/app.wimr.monitor.svg"
 
-screenshots:
+screenshots: build
 	mkdir -p docs/screenshots
-	$(SNAP) --scene overview --theme dark --snap docs/screenshots/linux.png
+	$(SNAP) dark docs/screenshots/linux.png
 else
 APP := dist/WIMR.app
 CONTENTS := $(APP)/Contents
 ICONSET := target/WIMR.iconset
 
-app: target/WIMR.icns
-	cargo build --release --locked
+app: target/WIMR.icns build
 	mkdir -p $(CONTENTS)/MacOS $(CONTENTS)/Resources
 	cp macos/Info.plist $(CONTENTS)/
 	cp target/WIMR.icns $(CONTENTS)/Resources/
-	install -m 755 "$(TARGET)/release/wimr" $(CONTENTS)/MacOS/WIMR
+	install -m 755 target/wimr $(CONTENTS)/MacOS/WIMR
 	codesign --force --sign - $(APP)
 	codesign --verify --strict $(APP)
 
@@ -46,15 +59,23 @@ target/WIMR.icns: macos/WIMR.svg
 run: app
 	open $(APP)
 
-screenshots:
+screenshots: build
 	mkdir -p target/screenshots docs/screenshots
-	$(SNAP) --scene overview --theme light --snap target/screenshots/light.png
-	$(SNAP) --scene overview --theme dark --snap target/screenshots/dark.png
-	$(SNAP) --scene history --theme dark --snap target/screenshots/history.png
+	$(SNAP) light target/screenshots/light.png
+	$(SNAP) dark target/screenshots/dark.png
+	$(SNAP) history target/screenshots/history.png
 	swift macos/frame.swift $(addprefix target/screenshots/,light.png dark.png history.png)
 endif
 
-test:
-	cargo fmt --check
-	cargo clippy --all-targets --locked -- -D warnings
-	cargo test --locked
+build: $(NATIVE)
+	mkdir -p target
+	cd blood && "$(BLOOD)" build -o ../target/wimr
+
+check: $(NATIVE)
+	cd blood && "$(BLOOD)" check
+	cd blood && "$(BLOOD)" test
+	cd blood && "$(BLOOD)" lint
+
+test: check
+	$(MAKE) build
+	target/wimr --sample

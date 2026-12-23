@@ -1,4 +1,4 @@
-// Thin bridge for IOKit's dynamically typed properties and AppKit's icon service.
+// Native access to IOKit, Mach and libproc.
 #import <AppKit/AppKit.h>
 #import <IOKit/IOKitLib.h>
 #import <libproc.h>
@@ -198,35 +198,5 @@ void wimr_gpu(int32_t *stats, void *context,
             IOObjectRelease(children);
         }
         IOObjectRelease(gpu);
-    }
-}
-
-// AppKit draws into premultiplied RGBA. Rune expects straight alpha.
-bool wimr_icon(const char *path, unsigned char *rgba, int32_t side) {
-    @autoreleasepool {
-        NSString *file = [NSString stringWithUTF8String:path];
-        if (!file) return false;
-        NSImage *image = [NSWorkspace.sharedWorkspace iconForFile:file];
-        if (!image) return false;
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-            initWithBitmapDataPlanes:NULL pixelsWide:side pixelsHigh:side
-            bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO
-            colorSpaceName:NSDeviceRGBColorSpace bitmapFormat:0
-            bytesPerRow:side*4 bitsPerPixel:32];
-        NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
-        if (!ctx) return false;
-        [NSGraphicsContext saveGraphicsState];
-        NSGraphicsContext.currentContext = ctx;
-        [image drawInRect:NSMakeRect(0, 0, side, side) fromRect:NSZeroRect
-                operation:NSCompositingOperationCopy fraction:1.0];
-        [NSGraphicsContext restoreGraphicsState];
-        memcpy(rgba, rep.bitmapData, side * side * 4);
-        for (int i = 0; i < side * side * 4; i += 4) {
-            int a = rgba[i + 3];
-            if (a > 0 && a < 255) {
-                for (int j = i; j < i + 3; j++) rgba[j] = MIN(255, rgba[j] * 255 / a);
-            }
-        }
-        return true;
     }
 }
