@@ -7,7 +7,7 @@ Package {
         macos: Link {
             c_sources: ["native/mac.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit", "IOKit"]
+            frameworks: ["AppKit", "IOKit", "IOSurface", "QuartzCore"]
         }
         linux: Link {
             lib_dirs: ["lib"]

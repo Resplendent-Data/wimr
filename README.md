@@ -76,6 +76,6 @@ History stays in memory for the session: every second for five minutes, then one
 
 [Blood](blood/) owns the event loop, counter deltas, aggregation, history, search, sorting, layout, charts and controls. Its [FFI service](blood/host.blood) exchanges flat records and drawing commands with the [native adapters](blood/native/). macOS uses Objective-C for AppKit, Core Graphics, Mach, IOKit and libproc. Linux uses C for procfs, sysfs, optional NVML and GTK/Cairo/Pango. Both render on the CPU. The build has no Rust or Rune dependency.
 
-- `make test` runs Blood check, tests, lint, a release build and a live counter check. Linux also runs native fixtures for procfs, DRM and power sensors.
+- `make test` runs Blood check, tests, lint, a release build and a live counter check. macOS also checks changing frames, cached gradients, resizing and hiding on the AppKit layer. Linux runs native fixtures for procfs, DRM and power sensors.
 - `make screenshots` renders the current platform's README images at 2× using [synthetic readings](blood/preview.blood). No live process names are included.
 - Run Blood commands inside `blood/`. On Linux, run `make blood/lib/libwimr.a` from the repository root first to build the GTK adapter with the distribution's include paths.

@@ -43,7 +43,7 @@ ICONSET := target/WIMR.iconset
 check: macos-test
 macos-test:
 	mkdir -p target
-	$(CC) -fobjc-arc -Wall -O2 blood/native/window_test.m -framework AppKit -o target/window-test
+	$(CC) -fobjc-arc -Wall -O2 blood/native/window_test.m -framework AppKit -framework IOSurface -framework QuartzCore -o target/window-test
 	target/window-test
 
 app: target/WIMR.icns build

@@ -1,5 +1,5 @@
-// Exercise the AppKit presentation path. Saving the source bitmap (as the
-// screenshot command does) would miss a stale image in the view.
+// Inspect what AppKit actually hands to the compositor. Saving the source
+// bitmap would miss a stale image in the view.
 #import "window.h"
 #include <assert.h>
 
@@ -10,15 +10,34 @@ static void checkFrame(uint32_t color) {
     wm_end();
 
     NSView *view=window.contentView;
-    NSBitmapImageRep *pixels=[view bitmapImageRepForCachingDisplayInRect:view.bounds];
-    [view cacheDisplayInRect:view.bounds toBitmapImageRep:pixels];
-    NSColor *top=[[pixels colorAtX:pixels.pixelsWide/2 y:pixels.pixelsHigh/4]
-                  colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-    assert(top);
-    // Compare the dominant channel so the test tolerates display profiles.
-    if (color==0xff0000) assert(top.redComponent>MAX(top.greenComponent,top.blueComponent));
-    if (color==0x00ff00) assert(top.greenComponent>MAX(top.redComponent,top.blueComponent));
-    if (color==0x0000ff) assert(top.blueComponent>MAX(top.redComponent,top.greenComponent));
+    [view displayIfNeeded];
+    IOSurface *pixels=view.layer.contents;
+    assert([pixels isKindOfClass:IOSurface.class]);
+    assert(pixels.width==ceil(view.bounds.size.width*window.backingScaleFactor));
+    assert(pixels.height==ceil(view.bounds.size.height*window.backingScaleFactor));
+    kern_return_t result=[pixels lockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
+    assert(result==KERN_SUCCESS);
+    size_t x=pixels.width/2, y=pixels.height/4, stride=pixels.bytesPerRow/4;
+    const uint32_t *data=pixels.baseAddress;
+    assert(data[y*stride+x]==(0xff000000|color));
+    assert(data[3*y*stride+x]==0xff000000);
+    [pixels unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
+}
+
+static void checkPanel(uint32_t top,uint32_t bottom) {
+    wm_begin();
+    wm_box(0,0,input.w,input.h,0,top,bottom);
+    wm_end();
+    [window.contentView displayIfNeeded];
+    IOSurface *pixels=window.contentView.layer.contents;
+    kern_return_t result=[pixels lockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
+    assert(result==KERN_SUCCESS);
+    const uint32_t *data=pixels.baseAddress;
+    size_t x=pixels.width/2, y=pixels.height/4, stride=pixels.bytesPerRow/4;
+    uint32_t a=data[y*stride+x], b=data[3*y*stride+x];
+    assert((a & top)>(b & top));
+    assert((a & bottom)<(b & bottom));
+    [pixels unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
 }
 
 int main(void) {
@@ -28,9 +47,24 @@ int main(void) {
         [window setContentSize:NSMakeSize(160,120)];
         Event event;
         wm_next(&event,1);
+        // Use the live rendering path without bringing a test window forward.
+        previewing=NO;
         checkFrame(0xff0000);
+        IOSurface *first=window.contentView.layer.contents;
         checkFrame(0x00ff00);
+        assert(window.contentView.layer.contents!=first);
+        checkPanel(0xff0000,0x0000ff);
+        checkPanel(0xff0000,0x0000ff);
+        checkPanel(0x0000ff,0xff0000);
+        previewing=YES;
+        [window setContentSize:NSMakeSize(197,151)];
+        wm_next(&event,1);
+        previewing=NO;
         checkFrame(0x0000ff);
+        NSNotification *hidden=[NSNotification notificationWithName:NSWindowDidChangeOcclusionStateNotification
+                                                            object:window];
+        [(MonitorView *)window.contentView windowDidChangeOcclusionState:hidden];
+        assert(!frame && !window.contentView.layer.contents);
     }
     return 0;
 }

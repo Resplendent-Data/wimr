@@ -1,14 +1,16 @@
 // A pull-based AppKit host. The Blood loop owns the view state and hit testing.
 #import <AppKit/AppKit.h>
+#import <IOSurface/IOSurface.h>
+#import <QuartzCore/QuartzCore.h>
 #include "host.h"
 
 static NSWindow *window;
-static NSBitmapImageRep *image;
-static NSGraphicsContext *context;
-static NSCache *icons, *fonts;
+static CGContextRef canvas;
+static IOSurface *drawing;
+static id frame; // Completed IOSurface, or a CGImage for PNG export / fallback.
+static NSCache *icons, *fonts, *panels;
 static uint64_t pending, deadline;
 static Event input;
-static CGFloat scale;
 static BOOL closed, previewing;
 static char search[1024];
 
@@ -18,24 +20,21 @@ static char search[1024];
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)isOpaque { return YES; }
-- (void)drawRect:(NSRect)rect {
-    if (!context) return;
-    // AppKit can cache the first draw of a reused NSBitmapImageRep. Take a
-    // fresh snapshot of the backing context for each presentation.
-    CGImageRef frame=CGBitmapContextCreateImage(context.CGContext);
-    if (!frame) return;
-    CGContextRef dst=NSGraphicsContext.currentContext.CGContext;
-    CGContextSaveGState(dst);
-    CGContextTranslateCTM(dst,0,NSHeight(self.bounds));
-    CGContextScaleCTM(dst,1,-1);
-    CGContextDrawImage(dst,self.bounds,frame);
-    CGContextRestoreGState(dst);
-    CGImageRelease(frame);
-}
-- (void)viewDidChangeEffectiveAppearance { pending=2; }
-- (void)windowDidResize:(NSNotification *)n { pending=2; }
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer { self.layer.contents=frame; }
+- (void)viewDidChangeEffectiveAppearance { [icons removeAllObjects]; pending=2; }
+- (void)windowDidResize:(NSNotification *)n { [panels removeAllObjects]; pending=2; }
+- (void)windowDidChangeBackingProperties:(NSNotification *)n { pending=2; }
 - (void)windowDidBecomeKey:(NSNotification *)n { pending=2; }
-- (void)windowDidChangeOcclusionState:(NSNotification *)n { pending=2; }
+- (void)windowDidChangeOcclusionState:(NSNotification *)n {
+    if (!(window.occlusionState & NSWindowOcclusionStateVisible)) {
+        frame=nil;
+        self.layer.contents=nil;
+        [panels removeAllObjects];
+        [icons removeAllObjects];
+    }
+    pending=2;
+}
 - (void)windowWillClose:(NSNotification *)n { closed=YES; }
 - (void)pointer:(NSEvent *)e kind:(uint64_t)kind {
     NSPoint p=[self convertPoint:e.locationInWindow fromView:nil];
@@ -93,6 +92,7 @@ uint64_t wm_open(uint64_t preview) {
         [NSApp setActivationPolicy:previewing?NSApplicationActivationPolicyProhibited:NSApplicationActivationPolicyRegular];
         icons=[NSCache new]; icons.countLimit=160;
         fonts=[NSCache new]; fonts.countLimit=64;
+        panels=[NSCache new]; panels.totalCostLimit=3*1024*1024;
         NSRect r=NSMakeRect(0,0,1080,760);
         window=[[NSWindow alloc] initWithContentRect:r styleMask:NSWindowStyleMaskTitled |
                 NSWindowStyleMaskResizable | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
@@ -104,6 +104,7 @@ uint64_t wm_open(uint64_t preview) {
         window.releasedWhenClosed=NO;
         window.contentMinSize=NSMakeSize(800,530);
         MonitorView *view=[[MonitorView alloc] initWithFrame:r];
+        view.wantsLayer=YES;
         window.contentView=view;
         window.delegate=view;
         [window makeFirstResponder:view];
@@ -146,6 +147,7 @@ uint64_t wm_next(Event *out, size_t len) {
                 *out=input;
                 uint64_t kind=pending;
                 pending=0;
+                if (kind==2 && !input.visible) continue;
                 return kind;
             }
             NSDate *until=[NSDate dateWithTimeIntervalSinceNow:(deadline-now)/1e9];
@@ -165,26 +167,46 @@ static NSString *decode(const uint8_t *s,size_t len) {
 }
 void wm_begin(void) {
     @autoreleasepool {
-        scale=previewing?2:window.backingScaleFactor;
+        CGFloat scale=previewing?2:window.backingScaleFactor;
         NSInteger w=ceil(input.w*scale), h=ceil(input.h*scale);
-        if (!image || image.pixelsWide!=w || image.pixelsHigh!=h) {
-            image=[[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:w pixelsHigh:h
-                bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace
-                bytesPerRow:0 bitsPerPixel:32];
-            context=[NSGraphicsContext graphicsContextWithBitmapImageRep:image];
+        if (w<=0 || h<=0) return;
+        // Give Core Animation a fresh surface per frame. The compositor can
+        // retain the previous one until it has finished reading its pixels.
+        if (!previewing) {
+            drawing=[[IOSurface alloc] initWithProperties:@{
+                IOSurfacePropertyKeyWidth:@(w), IOSurfacePropertyKeyHeight:@(h),
+                IOSurfacePropertyKeyBytesPerElement:@4,
+                IOSurfacePropertyKeyPixelFormat:@((uint32_t)'BGRA')
+            }];
+            if ([drawing lockWithOptions:0 seed:NULL]!=KERN_SUCCESS) drawing=nil;
+        }
+        // With no surface, Core Graphics allocates the bitmap itself.
+        CGColorSpaceRef space=CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        canvas=CGBitmapContextCreate(drawing.baseAddress,w,h,8,drawing.bytesPerRow,
+                space,kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(space);
+        if (!canvas) {
+            [drawing unlockWithOptions:0 seed:NULL];
+            drawing=nil;
+            return;
         }
         [NSGraphicsContext saveGraphicsState];
-        CGContextRef cg=context.CGContext;
-        CGContextSaveGState(cg);
-        CGContextTranslateCTM(cg,0,h);
-        CGContextScaleCTM(cg,scale,-scale);
-        NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:cg flipped:YES];
+        CGContextTranslateCTM(canvas,0,h);
+        CGContextScaleCTM(canvas,scale,-scale);
+        NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:canvas flipped:YES];
     }
 }
 void wm_end(void) {
     @autoreleasepool {
-        CGContextRestoreGState(context.CGContext);
+        if (!canvas) return;
         [NSGraphicsContext restoreGraphicsState];
+        if (!drawing) frame=CFBridgingRelease(CGBitmapContextCreateImage(canvas));
+        CGContextRelease(canvas);
+        canvas=NULL;
+        if (drawing) {
+            if ([drawing unlockWithOptions:0 seed:NULL]==KERN_SUCCESS) frame=drawing;
+            drawing=nil;
+        }
         if (!previewing) {
             for (int i=0;i<3;i++) {
                 NSButton *b=[window standardWindowButton:i];
@@ -197,14 +219,59 @@ void wm_end(void) {
         }
     }
 }
+// Rasterize only the repeated artwork at its display resolution. Readouts,
+// charts and controls are painted separately on every frame.
+static void paintCached(NSCache *cache,NSString *key,NSRect rect,void (^paint)(NSRect)) {
+    CGFloat scale=CGContextGetCTM(canvas).a;
+    size_t w=lround(rect.size.width*scale),h=lround(rect.size.height*scale);
+    id tile=[cache objectForKey:key];
+    if (!tile || CGImageGetWidth((__bridge CGImageRef)tile)!=w ||
+                 CGImageGetHeight((__bridge CGImageRef)tile)!=h) {
+        CGContextRef c=CGBitmapContextCreate(NULL,w,h,8,0,CGBitmapContextGetColorSpace(canvas),
+                kCGImageAlphaPremultipliedFirst|kCGBitmapByteOrder32Little);
+        if (!c) { paint(rect); return; }
+        CGContextClearRect(c,CGRectMake(0,0,w,h));
+        CGContextTranslateCTM(c,0,h);
+        CGContextScaleCTM(c,scale,-scale);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
+        paint((NSRect){NSZeroPoint,rect.size});
+        [NSGraphicsContext restoreGraphicsState];
+        tile=CFBridgingRelease(CGBitmapContextCreateImage(c));
+        CGContextRelease(c);
+        if (!tile) { paint(rect); return; }
+        [cache setObject:tile forKey:key cost:w*h*4];
+    }
+    CGContextSaveGState(canvas);
+    CGContextTranslateCTM(canvas,NSMinX(rect),NSMaxY(rect));
+    CGContextScaleCTM(canvas,1,-1);
+    CGContextDrawImage(canvas,(NSRect){NSZeroPoint,rect.size},(__bridge CGImageRef)tile);
+    CGContextRestoreGState(canvas);
+}
 void wm_box(double x,double y,double w,double h,double r,uint32_t a,uint32_t b) {
+    if (!canvas) return;
     @autoreleasepool {
-        NSBezierPath *p=[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(x,y,w,h) xRadius:r yRadius:r];
-        if (a==b) { [color(a) setFill]; [p fill]; }
-        else [[[NSGradient alloc] initWithStartingColor:color(a) endingColor:color(b)] drawInBezierPath:p angle:90];
+        NSRect rect=NSMakeRect(x,y,w,h);
+        if (a==b) {
+            [color(a) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:r yRadius:r] fill];
+            return;
+        }
+        void (^paint)(NSRect)=^(NSRect bounds) {
+            NSBezierPath *p=[NSBezierPath bezierPathWithRoundedRect:bounds xRadius:r yRadius:r];
+            [[[NSGradient alloc] initWithStartingColor:color(a) endingColor:color(b)] drawInBezierPath:p angle:90];
+        };
+        CGFloat scale=CGContextGetCTM(canvas).a;
+        // Only large, pixel-aligned backgrounds amortize a cached copy.
+        if (w*h>=16000 && !window.inLiveResize && round(x*scale)==x*scale && round(w*scale)==w*scale &&
+            round(y*scale)==y*scale && round(h*scale)==h*scale) {
+            NSString *key=[NSString stringWithFormat:@"%g,%g,%g,%x,%x",w,h,r,a,b];
+            paintCached(panels,key,rect,paint);
+        } else paint(rect);
     }
 }
 void wm_text(double x,double y,double w,double size,uint64_t flags,uint32_t rgb,const uint8_t *s,size_t n) {
+    if (!canvas) return;
     @autoreleasepool {
         NSNumber *key=@(size*10+(flags>>2)*1000);
         NSFont *font=[fonts objectForKey:key];
@@ -221,7 +288,8 @@ void wm_text(double x,double y,double w,double size,uint64_t flags,uint32_t rgb,
     }
 }
 void wm_line(double x,double y,double xx,double yy,double width,uint32_t rgb) {
-    CGContextRef cg=context.CGContext;
+    CGContextRef cg=canvas;
+    if (!cg) return;
     CGContextSetRGBStrokeColor(cg,(rgb>>16&255)/255.,(rgb>>8&255)/255.,(rgb&255)/255.,1);
     CGContextSetLineWidth(cg,width);
     CGContextSetLineCap(cg,kCGLineCapRound);
@@ -230,19 +298,20 @@ void wm_line(double x,double y,double xx,double yy,double width,uint32_t rgb) {
     CGContextStrokePath(cg);
 }
 void wm_icon(double x,double y,const uint8_t *s,size_t n) {
+    if (!canvas) return;
     @autoreleasepool {
         NSString *path=decode(s,n);
-        NSImage *icon=[icons objectForKey:path];
-        if (!icon) {
-            icon=[NSWorkspace.sharedWorkspace iconForFile:path];
-            if (icon) [icons setObject:icon forKey:path];
-        }
-        [icon drawInRect:NSMakeRect(x,y,25,25) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
-            fraction:1 respectFlipped:YES hints:nil];
+        paintCached(icons,path,NSMakeRect(x,y,25,25),^(NSRect bounds) {
+            NSImage *icon=[NSWorkspace.sharedWorkspace iconForFile:path];
+            [icon drawInRect:bounds fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                fraction:1 respectFlipped:YES hints:nil];
+        });
     }
 }
 uint64_t wm_save(const uint8_t *s,size_t n) {
     @autoreleasepool {
+        if (!previewing || !frame) return 0;
+        NSBitmapImageRep *image=[[NSBitmapImageRep alloc] initWithCGImage:(__bridge CGImageRef)frame];
         return [[image representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:decode(s,n) atomically:YES];
     }
 }
