@@ -46,6 +46,7 @@ uint64_t wm_string(uint64_t kind, uint64_t pid, uint8_t *, size_t);
 uint64_t wm_open(uint64_t preview);
 uint64_t wm_save(const uint8_t *,size_t);
 uint64_t wm_next(Event *, size_t);
+void wm_status(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t);
 void wm_begin(void);
 void wm_end(void);
 void wm_box(double,double,double,double,double,uint32_t,uint32_t);

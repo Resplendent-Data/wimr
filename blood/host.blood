@@ -34,6 +34,7 @@ priv extern service Host {
     fn open(preview: u64) -> u64 = "wm_open"
     fn save(path: [u8]) -> u64 = "wm_save"
     fn next(mut event: [Event]) -> u64 = "wm_next"
+    fn status(cpu: [u8], gpu: [u8], ram: [u8], power: [u8]) = "wm_status"
     fn begin() = "wm_begin"
     fn end() = "wm_end"
     fn box(x: f64, y: f64, w: f64, h: f64, r: f64, top: u32, bottom: u32) = "wm_box"

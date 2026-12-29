@@ -2,6 +2,12 @@ namespace wimr
 
 priv fn tick(mut s:State) needs { Host } {
     let f=collect(mut s.sampler)
+    // The menu bar follows the machine even when the window is showing history.
+    if f.m.mac != 0 {
+        let p=f.total
+        Host.status(value_text(CPU,p.cpu.to_f64()),value_text(GPU,p.gpu.to_f64()),
+                    value_text(MEMORY,p.mb.to_f64()),value_text(POWER,p.watts.to_f64()))
+    }
     if s.selected == NONE { record(mut s.frames,move f) }
     else { record(mut s.pending,move f) }
 }

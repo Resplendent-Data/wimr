@@ -40,9 +40,26 @@ static void checkPanel(uint32_t top,uint32_t bottom) {
     [pixels unlockWithOptions:kIOSurfaceLockReadOnly seed:NULL];
 }
 
+static void checkStatus(void) {
+    installStatus((MonitorView *)window.contentView);
+    NSStatusBarButton *button=statusItem.button;
+    assert(button.target==window.contentView && button.action==@selector(showMonitor:));
+    const uint8_t dash[]="—", ram[]="12.3 GB", busy[]="100.0%", power[]="15.2 W";
+    wm_status(dash,3,dash,3,ram,7,dash,3);
+    NSImage *first=button.image;
+    assert(first.template && [button.toolTip containsString:@"CPU —"]);
+    wm_status(busy,6,dash,3,ram,7,power,6);
+    assert([button.accessibilityValue isEqual:@"WIMR · CPU 100.0% · GPU — · RAM 12.3 GB · Power 15.2 W"]);
+    assert(button.image!=first && NSEqualSizes(first.size,button.image.size));
+    assert(button.image.TIFFRepresentation.length>0);
+    assert(!frame && !window.contentView.layer.contents);
+    [NSStatusBar.systemStatusBar removeStatusItem:statusItem];
+}
+
 int main(void) {
     @autoreleasepool {
         wm_open(1);
+        assert(!statusItem);
         window.contentMinSize=NSMakeSize(100,100);
         [window setContentSize:NSMakeSize(160,120)];
         Event event;
@@ -72,6 +89,7 @@ int main(void) {
         assert(kind==1 && !event.visible);
         wm_begin();
         assert(!canvas && !drawing);
+        checkStatus();
     }
     return 0;
 }

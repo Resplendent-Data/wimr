@@ -121,6 +121,10 @@ uint64_t wm_next(Event *out,size_t len) {
     return kind;
 }
 
+// The menu bar readout is macOS-only.
+void wm_status(const uint8_t *cpu,size_t c,const uint8_t *gpu,size_t g,
+               const uint8_t *ram,size_t r,const uint8_t *power,size_t p) {}
+
 static void color(uint32_t c) {
     cairo_set_source_rgb(canvas,(c>>16&255)/255.,(c>>8&255)/255.,(c&255)/255.);
 }

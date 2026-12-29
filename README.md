@@ -41,7 +41,9 @@ In this example, one browser renderer accounts for most of the memory growth. So
 
 **Live** pauses the view and **Go live** resumes it. Space toggles when no control is focused. **Esc** clears search, resumes live updates or goes back, in that order.
 
-WIMR samples once per second, even while paused or hidden. The live window refreshes every second in focus and every three seconds when another window has focus. Display updates stop when the system reports the window is hidden.
+WIMR samples once per second, even while paused or hidden. The live window refreshes every second in focus and every three seconds when another window has focus. Window updates stop when the system reports the window is hidden.
+
+On macOS, the menu bar shows system-wide CPU and GPU usage, RAM used and power draw (PWR). These readings stay live while you browse history or hide the window. Click the readings to bring WIMR forward.
 
 History stays in memory for the session: every second for five minutes, then one snapshot every ten seconds up to an hour. Snapshots share process names and paths. Pausing keeps the displayed history and collects a separate rolling hour until you resume. Short peaks between older snapshots may be missed. Quitting clears history.
 

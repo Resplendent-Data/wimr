@@ -5,6 +5,7 @@
 #include "host.h"
 
 static NSWindow *window;
+static NSStatusItem *statusItem;
 static CGContextRef canvas;
 static IOSurface *drawing;
 static id frame; // Completed IOSurface, or a CGImage for PNG export / fallback.
@@ -36,6 +37,12 @@ static char search[1024];
     pending=2;
 }
 - (void)windowWillClose:(NSNotification *)n { closed=YES; }
+- (void)showMonitor:(id)sender {
+    if (NSApp.hidden) [NSApp unhide:nil];
+    if (window.miniaturized) [window deminiaturize:nil];
+    [NSApp activate];
+    [window makeKeyAndOrderFront:nil];
+}
 - (void)pointer:(NSEvent *)e kind:(uint64_t)kind {
     NSPoint p=[self convertPoint:e.locationInWindow fromView:nil];
     input.x=p.x; input.y=p.y; pending=kind;
@@ -85,6 +92,13 @@ static char search[1024];
 }
 @end
 
+static void installStatus(MonitorView *view) {
+    statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    statusItem.button.target=view;
+    statusItem.button.action=@selector(showMonitor:);
+    statusItem.button.accessibilityLabel=@"Show WIMR";
+}
+
 uint64_t wm_open(uint64_t preview) {
     @autoreleasepool {
         previewing=preview!=0;
@@ -118,6 +132,7 @@ uint64_t wm_open(uint64_t preview) {
             [app.submenu addItemWithTitle:@"Quit WIMR" action:@selector(terminate:) keyEquivalent:@"q"];
             NSApp.mainMenu=menu;
             [NSApp finishLaunching];
+            installStatus(view);
             [window makeKeyAndOrderFront:nil];
             if (!NSBundle.mainBundle.bundleIdentifier) [NSApp activate];
         }
@@ -166,6 +181,41 @@ static NSColor *color(uint32_t rgb) {
 static NSString *decode(const uint8_t *s,size_t len) {
     return [[NSString alloc] initWithBytes:s length:len encoding:NSUTF8StringEncoding] ?: @"";
 }
+
+// Fixed columns keep the other menu bar items still as the readouts change.
+static NSImage *statusImage(NSArray<NSString *> *values) {
+    NSImage *image=[NSImage imageWithSize:NSMakeSize(154,20) flipped:NO drawingHandler:^BOOL(NSRect bounds) {
+        NSArray *labels=@[@"CPU",@"GPU",@"RAM",@"PWR"];
+        NSDictionary *label=@{NSFontAttributeName:[NSFont systemFontOfSize:9 weight:NSFontWeightSemibold],
+                              NSForegroundColorAttributeName:[NSColor.blackColor colorWithAlphaComponent:0.8]};
+        NSDictionary *value=@{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium]};
+        for (int i=0;i<4;i++) {
+            CGFloat y=i%2?0:10, right=i<2?66:bounds.size.width;
+            [labels[i] drawAtPoint:NSMakePoint(i<2?0:76,y) withAttributes:label];
+            CGFloat width=[values[i] sizeWithAttributes:value].width;
+            [values[i] drawAtPoint:NSMakePoint(right-width,y-1) withAttributes:value];
+        }
+        return YES;
+    }];
+    image.template=YES;
+    return image;
+}
+
+void wm_status(const uint8_t *cpu,size_t c,const uint8_t *gpu,size_t g,
+               const uint8_t *ram,size_t r,const uint8_t *power,size_t p) {
+    if (!statusItem) return;
+    @autoreleasepool {
+        NSStatusBarButton *button=statusItem.button;
+        NSArray *values=@[decode(cpu,c),decode(gpu,g),decode(ram,r),decode(power,p)];
+        NSString *summary=[NSString stringWithFormat:@"WIMR · CPU %@ · GPU %@ · RAM %@ · Power %@",
+                           values[0],values[1],values[2],values[3]];
+        if ([summary isEqual:button.toolTip]) return;
+        button.toolTip=summary;
+        button.accessibilityValue=summary;
+        button.image=statusImage(values);
+    }
+}
+
 void wm_begin(void) {
     @autoreleasepool {
         if (!input.visible) return;
