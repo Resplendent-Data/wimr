@@ -1,7 +1,7 @@
 namespace wimr
 
-// Process names and paths are interned outside the history. A point stores
-// one catalog index and four numbers. A negative rate means no measurement.
+// Process names and paths are interned outside the history.
+// A negative rate means no measurement.
 priv struct Identity {
     name: str, path: str, search: str
     pid: u64, group: u64, estimated: bool
@@ -14,7 +14,14 @@ priv struct Point {
     cpu: f32 = -1.0
     gpu: f32 = -1.0
     watts: f32 = -1.0
+    reads: f32 = -1.0
+    writes: f32 = -1.0
 }
+
+// Byte deltas are kept separately from instantaneous rates. Most processes
+// are idle, so only store transfers for active PIDs and the system (NONE).
+@derive(Copy)
+priv struct Transfer { id:u64, reads:u64, writes:u64 }
 
 @derive(Copy)
 priv struct Baseline { raw: Proc, point: Point }
@@ -26,6 +33,7 @@ priv struct Frame {
     kernel: f32 = -1.0
     energy: bool = false
     points: Vec<Point> = []
+    transfers: Vec<Transfer> = []
 }
 
 priv struct Sampler {
@@ -82,6 +90,23 @@ priv fn rate(a: u64, b: u64, dt: u64, scale: f64) -> f32 {
     ((b-a).to_f64() * scale / dt.to_f64()).to_f32()
 }
 
+priv fn disk_sample(mut point:Point,mut transfers:Vec<Transfer>,old:Proc,p:Proc) {
+    if p.disk == 0 || p.disk != old.disk || p.stamp <= old.stamp ||
+       p.read_bytes < old.read_bytes || p.write_bytes < old.write_bytes { return }
+    let dt=p.stamp-old.stamp
+    point.reads=rate(old.read_bytes,p.read_bytes,dt,1e9)
+    point.writes=rate(old.write_bytes,p.write_bytes,dt,1e9)
+    if point.id == NONE || p.read_bytes != old.read_bytes || p.write_bytes != old.write_bytes {
+        transfers.push(Transfer { id:point.id,reads:p.read_bytes-old.read_bytes,writes:p.write_bytes-old.write_bytes })
+    }
+}
+
+priv fn device(m:Machine) -> Proc {
+    let p:Proc=std.Default.default()
+    p.disk=m.disk; p.stamp=m.time; p.read_bytes=m.read_bytes; p.write_bytes=m.write_bytes
+    p
+}
+
 priv fn reading(p: Proc, old: Baseline, gpu: f32) -> Point {
     let q = old.raw
     let point = Point { id: old.point.id, mb: (p.bytes.to_f64()/1048576.0).to_f32(), gpu }
@@ -100,7 +125,8 @@ priv fn collect(mut s: Sampler) -> Frame needs { Host } {
         count = Host.read(mut sys, mut s.raw)
     }
     let m = sys[0]
-    let frame = Frame { m, total: Point { mb: m.used.to_f32(), gpu: m.gpu.to_f32(), watts: m.watts.to_f32() } }
+    let frame = Frame { m, total: Point { id:NONE,mb: m.used.to_f32(), gpu: m.gpu.to_f32(), watts: m.watts.to_f32() } }
+    disk_sample(mut frame.total,mut frame.transfers,device(s.last),device(m))
     if s.last.total > 0 && m.total > s.last.total {
         let dt = m.total - s.last.total
         frame.user = rate(s.last.user,m.user,dt,100.0)
@@ -149,6 +175,7 @@ priv fn collect(mut s: Sampler) -> Frame needs { Host } {
         }
         let load=if old.raw.stamp == 0 { -1.0f32 } else { loads.lookup(p.pid) ?? -1.0f32 }
         let point = reading(p,old,load)
+        disk_sample(mut point,mut frame.transfers,old.raw,p)
         frame.energy = frame.energy || p.energy > 0
         frame.points.push(point)
         prev.insert(p.pid,Baseline { raw: p, point })
@@ -176,6 +203,8 @@ priv fn combine(mut point: Point, r: Point) {
     point.cpu = add(point.cpu,r.cpu)
     point.gpu = add(point.gpu,r.gpu)
     point.watts = add(point.watts,r.watts)
+    point.reads = add(point.reads,r.reads)
+    point.writes = add(point.writes,r.writes)
 }
 
 priv fn lookup(frame: Frame, names: Vec<Identity>, id: u64) -> Option<Point> {
@@ -205,13 +234,20 @@ priv fn lookup(frame: Frame, names: Vec<Identity>, id: u64) -> Option<Point> {
 priv fn record(mut frames: Vec<Frame>, move frame: Frame) {
     let now = frame.m.time
     if !frames.is_empty() && now <= frames[frames.len()-1].m.time { frames.clear() }
-    let bucket = std.u64.MAX
-    frames.retain { f =>
-        let age = now - f.m.time
-        let b = f.m.time / 10000000000
-        let keep = age <= 300000000000 || (age <= 3600000000000 && b != bucket)
-        bucket = b
-        keep
-    }
     frames.push(move frame)
+    // Roll a discarded snapshot's bytes into the next interval. The first
+    // visible snapshot is the baseline, so its own transfers never count.
+    if now-frames[0].m.time > 3600000000000 {
+        frames.retain { f => now-f.m.time <= 3600000000000 }
+    }
+    let i=1u64
+    while i < frames.len() && now-frames[i].m.time > 300000000000 {
+        if frames[i].m.time/10000000000 == frames[i-1].m.time/10000000000 {
+            if frames.try_remove(i) is .Some(old) {
+                frames[i].transfers.append_copy(old.transfers)
+            }
+        } else {
+            i+=1
+        }
+    }
 }

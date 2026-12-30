@@ -32,12 +32,45 @@ uint64_t wm_clients(Client *out, size_t cap) {
     return nclients;
 }
 
+// Use whole-device counters independently of process visibility. Changing
+// the set of drives invalidates the previous aggregate for one interval.
+static void disk_stats(Machine *m) {
+    io_iterator_t iter;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOBlockStorageDriver"),&iter)) return;
+    io_object_t driver;
+    while ((driver=IOIteratorNext(iter))) {
+        io_registry_entry_t device;
+        if (!IORegistryEntryGetParentEntry(driver,kIOServicePlane,&device)) {
+            NSDictionary *info=CFBridgingRelease(IORegistryEntryCreateCFProperty(
+                device,CFSTR("Protocol Characteristics"),kCFAllocatorDefault,0));
+            IOObjectRelease(device);
+            if ([info[@"Physical Interconnect"] isEqual:@"Virtual Interface"]) {
+                IOObjectRelease(driver);
+                continue;
+            }
+        }
+        NSDictionary *stats=CFBridgingRelease(IORegistryEntryCreateCFProperty(
+            driver,CFSTR("Statistics"),kCFAllocatorDefault,0));
+        uint64_t ident;
+        if ([stats[@"Bytes (Read)"] isKindOfClass:NSNumber.class] &&
+            [stats[@"Bytes (Write)"] isKindOfClass:NSNumber.class] &&
+            !IORegistryEntryGetRegistryEntryID(driver,&ident)) {
+            m->disk+=ident;
+            m->read_bytes+=[stats[@"Bytes (Read)"] unsignedLongLongValue];
+            m->write_bytes+=[stats[@"Bytes (Write)"] unsignedLongLongValue];
+        }
+        IOObjectRelease(driver);
+    }
+    IOObjectRelease(iter);
+}
+
 static Machine counters(void) {
     static io_connect_t power;
     static mach_port_t host;
     if (!host) { host = mach_host_self(); power = wimr_power_open(); }
     Machine m = fresh();
     m.mac=1;
+    disk_stats(&m);
     m.cores = NSProcessInfo.processInfo.processorCount;
     m.ram = NSProcessInfo.processInfo.physicalMemory / 1048576.;
     host_cpu_load_info_data_t cpu = {0};
@@ -113,12 +146,15 @@ uint64_t wm_read(Machine *m, size_t len, Proc *out, size_t cap) {
         for (size_t i=0;i<n;i++) {
             int pid=ids[i].pid;
             struct rusage_info_v0 r;
-            uint64_t energy=0;
-            if (wimr_usage(pid,&r,&energy)) {
+            Proc p={.pid=pid,.stamp=m->time};
+            if (wimr_usage(pid,&r,&p)) {
                 uint64_t ns=(r.ri_user_time+r.ri_system_time)*(double)scale.numer/scale.denom;
                 uint64_t uuid;
                 memcpy(&uuid,r.ri_uuid,sizeof(uuid));
-                out[written++]=(Proc){pid,r.ri_proc_start_abstime^uuid,ns,energy,r.ri_phys_footprint,m->time,0};
+                p.start=r.ri_proc_start_abstime^uuid;
+                p.cpu=ns;
+                p.bytes=r.ri_phys_footprint;
+                out[written++]=p;
             } else if (pid>0) {
                 if (!refreshed || m->time-refreshed>=10000000000ull) refresh(m->time);
                 for (size_t j=0;j<count;j++) {

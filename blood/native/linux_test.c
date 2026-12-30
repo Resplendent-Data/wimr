@@ -55,5 +55,16 @@ int main(int argc,char **argv) {
     Proc p={0};
     assert(process("1 (test) name) S 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24",100,4096,&p));
     assert(p.bytes==24*4096 && p.cpu==290000000 && p.start==22);
+    process_io("rchar: 5000\nwchar: 123\nread_bytes: 0\ncancelled_write_bytes: 100\n",&p);
+    assert(!p.disk);
+    process_io("rchar: 5000\nread_bytes: 0\nwrite_bytes: 4294967296\ncancelled_write_bytes: 100\n",&p);
+    assert(p.disk && !p.read_bytes && p.write_bytes==4294967296ULL);
+    attribute(root,"block/nvme0n1/device","model","SSD");
+    attribute(root,"block/nvme0n1","stat","10 20 30 40 50 60 70 80 90 100 110");
+    attribute(root,"block/dm-0","stat","10 20 30 40 50 60 70 80 90 100 110");
+    char *block=g_build_filename(root,"block",NULL);
+    disk_stats(block,&m);
+    assert(m.disk && m.read_bytes==30*512 && m.write_bytes==70*512);
+    g_free(block);
     return 0;
 }

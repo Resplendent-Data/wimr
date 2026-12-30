@@ -71,7 +71,8 @@ screenshots: build
 	$(SNAP) light target/screenshots/light.png
 	$(SNAP) dark target/screenshots/dark.png
 	$(SNAP) history target/screenshots/history.png
-	swift macos/frame.swift $(addprefix target/screenshots/,light.png dark.png history.png)
+	$(SNAP) disk target/screenshots/disk.png
+	swift macos/frame.swift $(addprefix target/screenshots/,light.png dark.png history.png disk.png)
 endif
 
 build: $(NATIVE)

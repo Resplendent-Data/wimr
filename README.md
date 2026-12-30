@@ -1,13 +1,13 @@
 # WIMR · Where Is My RAM?
 
-WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**, written in [Blood](https://github.com/anomalyco/blood). Drag back to a spike in power draw, memory use, or CPU or GPU activity to see which apps and processes were active at that moment.
+WIMR (pronounced *Wimmer*) is a native resource monitor for **macOS and Linux**, written in [Blood](https://github.com/anomalyco/blood). Drag back to a spike in disk I/O, power draw, memory use, or CPU or GPU activity to see which apps and processes were active at that moment.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dark.png">
-  <img src="docs/screenshots/light.png" alt="WIMR showing one minute of memory, CPU, GPU and power history above a list of apps sorted by memory use">
+  <img src="docs/screenshots/light.png" alt="WIMR showing one minute of memory, CPU, GPU, power and disk I/O history above a list of apps sorted by memory use">
 </picture>
 
-[macOS light](docs/screenshots/light.png) · [macOS dark](docs/screenshots/dark.png) · [Linux](docs/screenshots/linux.png) · [Process history](docs/screenshots/history.png) · All screenshots use sample data.
+[macOS light](docs/screenshots/light.png) · [macOS dark](docs/screenshots/dark.png) · [Linux](docs/screenshots/linux.png) · [Process history](docs/screenshots/history.png) · [Disk I/O](docs/screenshots/disk.png) · All screenshots use sample data.
 
 ## Build and run
 
@@ -31,7 +31,7 @@ On Linux, `make install` installs the executable, desktop launcher and icon unde
 ## Find what's growing
 
 1. Pick **1m**, **5m**, **15m** or **1h**. Sort by **RAM Δ** to find the apps that gained the most memory since the first visible reading. **New** means there was no baseline for that row.
-2. Drag a chart or the bottom timeline to move all four readouts and the process list together. Use **←** and **→** to step through samples.
+2. Drag any chart or the bottom timeline to move all five readouts and the process list together. Use **←** and **→** to step through samples.
 3. Click an app to see its processes, then a process to isolate its history. Search by name or PID with **⌘F** on macOS or **Ctrl+F** on Linux.
 4. On supported Macs, sort by **CPU W** to find the apps using the most CPU power. Click a row to see its estimated CPU watts over time. Go back to the overview for total system power.
 
@@ -39,13 +39,23 @@ On Linux, `make install` installs the executable, desktop launcher and icon unde
 
 In this example, one browser renderer accounts for most of the memory growth. Sorting by **RAM Δ** puts it at the top, even when other processes started out using more RAM.
 
-**Live** pauses the view and **Go live** resumes it. Space toggles when no control is focused. **Esc** clears search, resumes live updates or goes back, in that order.
+Click a resource's name or value for a wider chart and a breakdown below the five mini charts. Click it again to collapse it, or click another resource to switch the breakdown. Your selected time, app and sort order stay in place. In narrow windows the table drops the per-row charts to keep all the measurements visible.
+
+**Live** pauses the view and **Go live** resumes it. Space toggles when no control is focused. **Esc** clears search, resumes live updates, goes back or collapses the breakdown, in that order.
 
 WIMR samples once per second, even while paused or hidden. The live window refreshes every second in focus and every three seconds when another window has focus. Window updates stop when the system reports the window is hidden.
 
-On macOS, the menu bar shows system-wide CPU and GPU usage, RAM used and power draw (PWR). These readings stay live while you browse history or hide the window. Click the readings to bring WIMR forward.
+On macOS, the menu bar shows system-wide CPU and GPU usage, RAM used and power draw (PWR). Choose **WIMR → Show Disk I/O in Menu Bar** to add read (RD) and write (WR) speeds. These readings stay live while you browse history or hide the window. Click the readings to bring WIMR forward.
 
 History stays in memory for the session: every second for five minutes, then one snapshot every ten seconds up to an hour. Snapshots share process names and paths. Pausing keeps the displayed history and collects a separate rolling hour until you resume. Short peaks between older snapshots may be missed. Quitting clears history.
+
+## Find disk activity
+
+Sort by **Read** or **Write** to see which apps are busiest. Drag the disk graph to a spike to see transfer rates at that moment. Blue shows reads (↓) and pink shows writes (↑) on the same scale. Click **Disk I/O** to expand the graph and see totals and peak speeds. Click an app to see its combined graph and individual processes, then click a process to isolate it.
+
+Switch **Disk** from **Rates** to **Totals** in the process toolbar to sort by bytes transferred between the first and last visible samples. The totals stay fixed while you scrub and include measured transfers from helpers that exited. Older graph samples can miss brief peaks, but their bytes still count. WIMR never scans app files or measures storage space.
+
+System readings come from the drives. App readings use the counters the OS attributes to each process. Caching, deferred writes, short-lived processes and access restrictions can make these numbers differ. A dash means there is no measurement; zero means WIMR observed an idle interval. Groups sum available readings.
 
 ## Reading the counters
 
@@ -59,6 +69,7 @@ History stays in memory for the session: every second for five minutes, then one
 
 ### Linux
 
+- Disk I/O uses sectors from `/sys/block/<device>/stat` for whole devices with a device link, and `read_bytes` and `write_bytes` from accessible `/proc/<pid>/io` files.
 - WIMR reads `/proc/stat`, `/proc/meminfo` and individual process stats. Used RAM is `MemTotal − MemAvailable`. Process rows show resident memory (RSS), which can count the same shared pages multiple times. The footer shows the 10-second average of time when at least one task stalled on memory, if the kernel reports it.
 - The GPU panel uses the first DRM card exposing `gpu_busy_percent`, or the first NVIDIA GPU through the installed NVML driver library. VRAM appears when the driver reports it.
 - Power uses a system-labeled `hwmon` sensor if available. Otherwise, **Battery** shows discharge from system batteries using `power_now` or current × voltage. Charging and idle batteries alone provide no draw reading. Battery time uses `power_supply` energy or charge counters. Linux keeps the machine reading in app views because these sensors don't report per-process energy.
@@ -66,6 +77,7 @@ History stays in memory for the session: every second for five minutes, then one
 
 ### macOS
 
+- Disk I/O uses `IOBlockStorageDriver` statistics, skipping virtual interfaces. Process readings use `ri_diskio_bytesread` and `ri_diskio_byteswritten` from the same `proc_pid_rusage` call as CPU energy.
 - The system memory estimate combines non-purgeable internal pages, wired pages and compressed storage. Rows use physical footprint. `~` marks totals that include restricted processes. Every ten seconds WIMR reads PID, resident memory (RSS) and cumulative CPU time in one `/bin/ps` scan. For restricted processes it holds the latest RSS and interval-average CPU between scans, checking PID and start time every second. Short-lived restricted processes can be missed. Direct counters still update every second.
 - Device, renderer and tiler utilization come from the first IOKit `IOAccelerator`. Rows show elapsed GPU time from each client's `AppUsage` counters per sampling interval.
 - Power uses the AppleSMC `PSTR` system sensor on supported Macs. The fallback is `PowerTelemetryData.SystemLoad` from `AppleSmartBattery`, which can update more slowly. Both measure system load separately from battery charging and work without `sudo`.

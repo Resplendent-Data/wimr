@@ -8,6 +8,15 @@ priv const POWER: u64 = 3
 priv const NAME: u64 = 4
 priv const PID: u64 = 5
 priv const GROWTH: u64 = 6
+priv const READ: u64 = 7
+priv const WRITE: u64 = 8
+priv const READ_TOTAL: u64 = 9
+priv const WRITE_TOTAL: u64 = 10
+// The fifth card combines two independently sortable columns.
+priv const DISK: u64 = 4
+
+@derive(Copy)
+priv struct Volume { reads:f64 = -1.0, writes:f64 = -1.0 }
 
 @derive(Copy)
 priv struct Row {
@@ -16,6 +25,7 @@ priv struct Row {
     estimated: bool
     delta: f32 = 0.0
     new_pid: bool = true
+    volume: Volume = Volume {}
 }
 
 priv struct State {
@@ -31,6 +41,11 @@ priv struct State {
     sort: u64 = MEMORY
     desc: bool = true
     trend: u64 = MEMORY
+    detail: u64 = NONE
+    show_totals: bool = false
+    totals: Vec<Volume> = []
+    totals_start: u64 = NONE
+    totals_end: u64 = NONE
     query: str = ""
     editing: bool = false
     scroll: f64 = 0.0
@@ -50,10 +65,17 @@ priv fn start(s: State) -> u64 {
 }
 
 priv fn metric(p: Point, k: u64) -> f32 {
-    match k { 0 => p.mb, 1 => p.cpu, 2 => p.gpu, _ => p.watts }
+    match k { 0 => p.mb, 1 => p.cpu, 2 => p.gpu, 3 => p.watts, 7 => p.reads, _ => p.writes }
 }
 
 priv fn grouped(s: State) -> bool { s.grouped && s.scope == NONE }
+
+priv fn sort_value(r:Row,k:u64) -> f64 {
+    if k == READ_TOTAL { return r.volume.reads }
+    if k == WRITE_TOTAL { return r.volume.writes }
+    if k == GROWTH { return r.delta.to_f64() }
+    metric(r.point,k).to_f64()
+}
 
 priv fn compare(names: Vec<Identity>, a: Row, b: Row, sort: u64, desc: bool) -> Ordering {
     let na = names[a.point.id].name
@@ -62,8 +84,8 @@ priv fn compare(names: Vec<Identity>, a: Row, b: Row, sort: u64, desc: bool) -> 
     if sort == NAME { ord = std.text.cmp(na,nb) }
     else if sort == PID { ord = a.number.cmp(b.number) }
     else {
-        let x = if sort == GROWTH { a.delta } else { metric(a.point,sort) }
-        let y = if sort == GROWTH { b.delta } else { metric(b.point,sort) }
+        let x = sort_value(a,sort)
+        let y = sort_value(b,sort)
         let ax = if sort == GROWTH { a.new_pid } else { x < 0.0 }
         let bx = if sort == GROWTH { b.new_pid } else { y < 0.0 }
         if ax != bx { return if ax { .Greater } else { .Less } }
@@ -77,10 +99,47 @@ priv fn compare(names: Vec<Identity>, a: Row, b: Row, sort: u64, desc: bool) -> 
     if ord is .Greater { .Less } else { .Greater }
 }
 
+priv fn accumulate(mut v:Volume,d:Transfer) {
+    v.reads=std.num.max(0.0,v.reads)+d.reads.to_f64()
+    v.writes=std.num.max(0.0,v.writes)+d.writes.to_f64()
+}
+
+// Sum the entire displayed range, including helpers that have since exited.
+// Scrubbing changes the rates and visible rows, not the range boundaries.
+priv fn volumes(s:State) -> Vec<Volume> {
+    let names=s.sampler.names
+    let totals=Vec.filled<Volume>(names.len()+1,Volume {})
+    for i in start(s)+1..s.frames.len() {
+        let f=s.frames[i]
+        for p in f.points {
+            if p.reads < 0.0 { continue }
+            let group=names[p.id].group
+            if totals[p.id].reads < 0.0 { totals[p.id]=Volume { reads:0.0,writes:0.0 } }
+            if totals[group].reads < 0.0 { totals[group]=Volume { reads:0.0,writes:0.0 } }
+        }
+        for d in f.transfers {
+            if d.id == NONE { accumulate(mut totals[names.len()],d) }
+            else {
+                accumulate(mut totals[d.id],d)
+                accumulate(mut totals[names[d.id].group],d)
+            }
+        }
+    }
+    move totals
+}
+
 priv fn rebuild(mut s: State) {
+    // Reuse the range totals while scrubbing, searching and drilling down.
+    let first=start(s)
+    let end=s.frames[s.frames.len()-1].m.time
+    if (s.show_totals || s.detail == DISK) && (s.totals_start != s.frames[first].m.time || s.totals_end != end) {
+        s.totals=volumes(s)
+        s.totals_start=s.frames[first].m.time
+        s.totals_end=end
+    }
     let names = s.sampler.names
     let f = s.frames[current(s)]
-    let base = s.frames[start(s)]
+    let base = s.frames[first]
     let groups = grouped(s)
     let q = std.text.lower(s.query.trim())
     let rows: Vec<Row> = Vec.with_capacity(f.points.len())
@@ -106,6 +165,7 @@ priv fn rebuild(mut s: State) {
             }
         }
         if !matches { continue }
+        if s.show_totals { row.volume=s.totals[row.point.id] }
         if lookup(base,names,row.point.id) is .Some(old) {
             row.delta = row.point.mb-old.mb
             row.new_pid = false
@@ -127,8 +187,8 @@ priv fn resume(mut s: State) {
 // still refers to them. Drop expired strings and recycle slots in batches.
 priv fn prune(mut s:State) {
     let used=Vec.filled<bool>(s.sampler.names.len(),false)
-    for f in s.frames { for p in f.points { used[p.id]=true } }
-    for f in s.pending { for p in f.points { used[p.id]=true } }
+    for f in s.frames { mark_used(mut used,f) }
+    for f in s.pending { mark_used(mut used,f) }
     if s.scope != NONE { used[s.scope]=true }
     for i in 0..used.len() {
         if used[i] { used[s.sampler.names[i].group]=true }
@@ -143,6 +203,11 @@ priv fn prune(mut s:State) {
         s.sampler.names[i]=Identity { name:"",path:"",search:"",pid:0,group:NONE,estimated:false }
         s.sampler.free.push(i)
     }
+}
+
+priv fn mark_used(mut used:Vec<bool>,f:Frame) {
+    for p in f.points { used[p.id]=true }
+    for d in f.transfers { if d.id != NONE { used[d.id]=true } }
 }
 
 priv fn select_time(mut s: State, fraction: f64) {
@@ -167,7 +232,8 @@ priv fn key(mut s: State, code: u64, text: str) {
     if code == 2 {
         if s.editing || !s.query.is_empty() { s.editing = false; s.query = "" }
         else if s.selected != NONE { resume(mut s) }
-        else { back(mut s) }
+        else if s.scope != NONE { back(mut s) }
+        else { s.detail=NONE }
     } else if code == 5 { s.editing = true }
     else if s.editing {
         if code == 6 && !s.query.is_empty() {
@@ -191,7 +257,15 @@ priv fn sort_by(mut s: State, col: u64) {
     s.sort = col
     if col <= POWER { s.trend = col }
     if col == GROWTH { s.trend = MEMORY }
+    if col == READ || col == READ_TOTAL { s.trend=READ }
+    if col == WRITE || col == WRITE_TOTAL { s.trend=WRITE }
     s.scroll = 0.0
+}
+
+priv fn disk_columns(mut s:State,totals:bool) {
+    s.show_totals=totals
+    if s.sort == READ || s.sort == READ_TOTAL { s.sort=if totals { READ_TOTAL } else { READ } }
+    if s.sort == WRITE || s.sort == WRITE_TOTAL { s.sort=if totals { WRITE_TOTAL } else { WRITE } }
 }
 
 priv fn inspect(mut s: State, id: u64) {

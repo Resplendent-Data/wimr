@@ -2,12 +2,14 @@ namespace wimr
 
 // Fixed data only. Screenshots never enumerate the host's running apps.
 priv fn preview(mut s:State,detail:bool,linux:bool) {
-    let apps:[str;10]=["Safari","Xcode","Photos","Maps","Mail","Music","Messages","Finder","Calendar","Preview"]
-    let tools:[str;10]=["Firefox","Code","GIMP","Inkscape","Thunderbird","Rhythmbox","Signal","Files","Terminal","Settings"]
-    let sizes:[f32;10]=[5100.0,3600.0,2130.0,1600.0,950.0,750.0,550.0,440.0,320.0,129.0]
+    let apps:[str;14]=["Safari","Xcode","Photos","Maps","Mail","Music","Messages","Finder","Calendar","Preview",
+        "Notes","Reminders","Books","Calculator"]
+    let tools:[str;14]=["Firefox","Code","GIMP","Inkscape","Thunderbird","Rhythmbox","Signal","Files","Terminal","Settings",
+        "Text Editor","Tasks","Document Viewer","Calculator"]
+    let sizes:[f32;14]=[5100.0,3600.0,2130.0,1600.0,950.0,750.0,550.0,440.0,320.0,235.0,190.0,151.0,106.0,60.0]
     let ids:Vec<u64>=[]
     s.chip=if linux { "Ryzen 9 7900" } else { "Apple M4 Pro" }
-    for i in 0..10u64 {
+    for i in 0..apps.len() {
         let app=if linux { tools[i].clone() } else { apps[i].clone() }
         let path=if linux { "" } else if i == 0 || i == 1 { "/Applications/$app.app/Contents/MacOS/$app" }
             else if i == 7 { "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder" }
@@ -37,15 +39,21 @@ priv fn preview(mut s:State,detail:bool,linux:bool) {
         m.watts=watts.to_f64(); m.battery=1; m.percent=72.0; m.remaining=56.0; m.capacity=78.0
         m.render=if linux { 3124.0 } else { gpu.to_f64()*0.85 }
         m.tile=if linux { 8192.0 } else { gpu.to_f64()*0.4 }
-        let f=Frame { m,total:Point { mb,cpu,gpu,watts },user:cpu*0.8,kernel:cpu*0.2,energy:!linux }
+        let reads=(12.0+3.0*(t*0.45).sin()+noise+55.0*spike)*1048576.0
+        let writes=(6.0+noise+32.0*std.num.max(0.0f32,1.0-(t-23.0).abs()/8.0))*1048576.0
+        let f=Frame { m,total:Point { id:NONE,mb,cpu,gpu,watts,reads,writes },user:cpu*0.8,kernel:cpu*0.2,energy:!linux }
+        f.transfers.push(Transfer { id:NONE,reads:reads.to_u64(),writes:writes.to_u64() })
         for j in 0..ids.len() {
             let k=if j < 9 { 0u64 } else if j < 14 { 1u64 } else { j-12 }
             let weight=if k == 0 { (9-j).to_f32()/45.0 } else if k == 1 { (14-j).to_f32()/15.0 } else { 1.0f32 }
             let wave=(t*0.22+j.to_f32()).sin()
             let extra=if j == 1 { t*14.0 } else { 12.0*wave+noise*3.0 }
             let load=(if k == 1 { cpu*5.0 } else { cpu*2.5/(1.0+k.to_f32()) })*weight
+            let r=if k > 4 && wave < 0.5 { 0.0f32 } else { reads*weight*(1.0+wave*0.2)/(2.2+k.to_f32()*5.0) }
+            let w=if k > 3 && wave > -0.6 { 0.0f32 } else { writes*weight*(1.0-wave*0.25)/(2.0+(k.to_f32()-1.0).abs()*5.0) }
+            f.transfers.push(Transfer { id:ids[j],reads:r.to_u64(),writes:w.to_u64() })
             f.points.push(Point { id:ids[j],mb:sizes[k]*weight+extra,cpu:load,gpu:gpu*weight/(1.0+k.to_f32()),
-                watts:if linux { -1.0 } else { load*0.034 } })
+                watts:if linux { -1.0 } else { load*0.034 },reads:r,writes:w })
         }
         record(mut s.frames,move f)
     }

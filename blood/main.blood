@@ -6,7 +6,8 @@ priv fn tick(mut s:State) needs { Host } {
     if f.m.mac != 0 {
         let p=f.total
         Host.status(value_text(CPU,p.cpu.to_f64()),value_text(GPU,p.gpu.to_f64()),
-                    value_text(MEMORY,p.mb.to_f64()),value_text(POWER,p.watts.to_f64()))
+                    value_text(MEMORY,p.mb.to_f64()),value_text(POWER,p.watts.to_f64()),
+                    transfer(p.reads.to_f64(),true),transfer(p.writes.to_f64(),true))
     }
     if s.selected == NONE { record(mut s.frames,move f) }
     else { record(mut s.pending,move f) }
@@ -35,6 +36,8 @@ priv fn run(args:Vec<str>) needs { Host, std.sys.Stdio } fails { std.sys.IoError
         let e=events[0]
         if snap {
             preview(mut s,args[1] == "history",string(5,0) == "linux")
+            if args[1] == "disk" { s.detail=DISK; sort_by(mut s,WRITE) }
+            if args[1] == "history" { s.detail=MEMORY }
             e.dark=if args[1] == "light" { 0 } else { 1 }
         } else if kind == 1 {
             tick(mut s)
@@ -42,7 +45,7 @@ priv fn run(args:Vec<str>) needs { Host, std.sys.Stdio } fails { std.sys.IoError
             if ticks%300 == 0 { prune(mut s) }
             if s.selected != NONE || e.visible == 0 || (ticks > 1 && e.focused == 0 && ticks%3 != 0) { continue }
         } else if kind == 3 || kind == 4 { pointer(mut s,e,kind == 3) }
-        else if kind == 5 { s.scroll+=e.scroll/40.0 }
+        else if kind == 5 { s.scroll+=e.scroll/ROW_HEIGHT }
         else if kind == 6 { key(mut s,e.key,string(3,0)) }
         if s.frames.is_empty() { continue }
         if kind != 5 { rebuild(mut s) }

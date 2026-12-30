@@ -1,6 +1,6 @@
 Package {
     name: "wimr"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "wimr.main"
     ffi: Ffi {
         symbols: ["wm_*"]

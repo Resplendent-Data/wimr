@@ -2,12 +2,31 @@ namespace wimr
 
 priv const SPANS: [u64;4] = [60,300,900,3600]
 priv const TIMES: [str;4] = ["1m","5m","15m","1h"]
-priv const HEAD: [str;7] = ["Memory","CPU","GPU","CPU W","Name","PID","RAM Δ"]
-priv const COLS: [u64;7] = [NAME,PID,MEMORY,GROWTH,CPU,GPU,POWER]
+priv const HEAD: [str;11] = ["Memory","CPU","GPU","CPU W","Name","PID","RAM Δ","Read","Write","Total read","Total written"]
+priv const COLS: [u64;9] = [NAME,PID,MEMORY,GROWTH,CPU,GPU,POWER,READ,WRITE]
+priv const ROW_HEIGHT: f64 = 32.0
+priv const TOOL_HEIGHT: f64 = 46.0
+priv const HEAD_HEIGHT: f64 = 28.0
+priv const DETAIL_DRAG: u64 = 5
+priv const TIME_DRAG: u64 = 6
+priv const SCROLL_DRAG: u64 = 7
+
+priv fn column(s:State,i:u64) -> u64 {
+    let k=COLS[i]
+    if s.show_totals && k == READ { return READ_TOTAL }
+    if s.show_totals && k == WRITE { return WRITE_TOTAL }
+    k
+}
+
+priv fn table_top(s:State) -> f64 { if s.detail == NONE { 176.0 } else { 280.0 } }
+priv fn rows_top(s:State) -> f64 { table_top(s)+TOOL_HEIGHT+HEAD_HEIGHT }
+priv fn disk_control(s:State,e:Event) -> f64 { e.w-236.0-if s.scope == NONE { 339.0 } else { 175.0 } }
 
 priv fn header(s:State,e:Event,t:Skin) needs { Host } {
     let m=s.frames[current(s)].m
-    logo(if m.mac == 1 { 96.0 } else { 16.0 },14.0)
+    let mark=if m.mac == 1 { 96.0f64 } else { 16.0f64 }
+    logo(mark,14.0)
+    text(mark+40.0,29.0,72.0,17.0,8,t.ink,"WIMR")
     if m.percent >= 0.0 {
         let x=e.w-505.0
         glass(x,15.0,189.0,28.0,7.0)
@@ -34,61 +53,79 @@ priv fn header(s:State,e:Event,t:Skin) needs { Host } {
 
 priv fn toolbar(s:State,e:Event,t:Skin) needs { Host } {
     let x=e.w-236.0
+    let y=table_top(s)+TOOL_HEIGHT/2.0
+    let disk=disk_control(s,e)
     let count=s.rows.len()
     if s.scope == NONE {
-        text(28.0,322.0,98.0,18.0,8,t.ink,"Processes")
-        box(128.0,311.0,42.0,22.0,6.0,t.well)
-        text(128.0,322.0,42.0,12.0,6,t.dim,"$count")
-        box(x-161.0,305.0,150.0,34.0,10.0,t.well)
-        button(t,x-158.0,308.0,77.0,"Grouped",s.grouped)
-        button(t,x-80.0,308.0,66.0,"By PID",!s.grouped)
+        text(26.0,y,94.0,16.0,8,t.ink,"Processes")
+        box(118.0,y-10.0,42.0,20.0,6.0,t.well)
+        text(118.0,y,42.0,12.0,6,t.dim,"$count")
+        box(x-161.0,y-17.0,150.0,34.0,10.0,t.well)
+        button(t,x-158.0,y-14.0,77.0,"Grouped",s.grouped)
+        button(t,x-80.0,y-14.0,66.0,"By PID",!s.grouped)
     } else {
         let id=s.sampler.names[s.scope]
-        panel(t,26.0,306.0,68.0,29.0,7.0)
-        text(26.0,321.0,68.0,13.0,6,t.ink,"‹  Back")
-        badge(t,s,s.scope,110.0,310.0)
+        panel(t,24.0,y-14.0,64.0,27.0,7.0)
+        text(24.0,y,64.0,12.5,6,t.ink,"‹  Back")
+        badge(t,s,s.scope,102.0,y-12.0)
         let suffix=if id.group == s.scope { " · $count processes" } else { " · PID ${id.pid}" }
-        text(145.0,322.0,x-159.0,17.0,8,t.ink,"${id.name}$suffix")
+        text(135.0,y,disk-145.0,15.0,8,t.ink,"${id.name}$suffix")
     }
-    box(x,305.0,220.0,34.0,9.0,if s.editing { t.accent } else { t.edge })
-    box(x+1.5,306.5,217.0,31.0,8.0,t.alt)
-    box(x+10.0,315.0,10.0,10.0,5.0,t.dim)
-    box(x+12.0,317.0,6.0,6.0,3.0,t.alt)
-    Host.line(x+18.0,323.0,x+23.0,328.0,1.8,t.dim)
+    text(disk,y,34.0,12.0,4,t.dim,"Disk")
+    box(disk+34.0,y-17.0,126.0,34.0,10.0,t.well)
+    button(t,disk+37.0,y-14.0,60.0,"Rates",!s.show_totals)
+    button(t,disk+97.0,y-14.0,60.0,"Totals",s.show_totals)
+    box(x,y-16.0,218.0,32.0,9.0,if s.editing { t.accent } else { t.edge })
+    box(x+1.5,y-14.5,215.0,29.0,8.0,t.alt)
+    box(x+10.0,y-7.0,10.0,10.0,5.0,t.dim)
+    box(x+12.0,y-5.0,6.0,6.0,3.0,t.alt)
+    Host.line(x+18.0,y+1.0,x+23.0,y+6.0,1.8,t.dim)
     let label=if s.editing { "${s.query}│" } else if s.query.is_empty() { "Search name or PID" } else { s.query.clone() }
-    text(x+30.0,322.0,141.0,12.5,0,t.dim,label)
-    panel(t,x+174.0,311.0,39.0,20.0,5.0)
+    text(x+30.0,y,141.0,12.5,0,t.dim,label)
+    panel(t,x+172.0,y-11.0,39.0,20.0,5.0)
     let shortcut=if s.frames[0].m.mac == 1 { "⌘F" } else { "Ctrl F" }
-    text(x+174.0,321.0,39.0,10.0,6,t.dim,if s.query.is_empty() { shortcut } else { "×" })
+    text(x+172.0,y-1.0,39.0,10.0,6,t.dim,if s.query.is_empty() { shortcut } else { "×" })
 }
 
-// Right edges are shared by painting and hit testing. Leave the name
-// flexible and collapse the memory bar first when the window narrows.
-priv fn edges(e:Event,energy:bool) -> [f64;8] {
-    let end=e.w-if e.w < 940.0 { 130.0 } else { 176.0 }
-    let gpu=end-if energy { 79.0 } else { 0.0 }
-    let mem=gpu-244.0
-    let pid=mem-if e.w < 940.0 { 106.0 } else { 183.0 }
-    [18.0,pid-66.0,pid,mem,gpu-146.0,gpu-73.0,gpu,end]
+// Keep every measurement at the minimum width. Give extra room to names,
+// sparklines and the memory bar as the window grows.
+priv fn edges(s:State,e:Event) -> [f64;10] {
+    let narrow=e.w < 1000.0
+    let end=e.w-if e.w < 920.0 { 42.0 } else if narrow { 132.0 } else { 156.0 }
+    let io=if narrow { 96.0f64 } else { 104.0f64 }
+    let power=end-2.0*io
+    let gpu=power-if !s.frames[current(s)].energy { 0.0 } else if narrow { 58.0 } else { 68.0 }
+    let cpu=gpu-if narrow { 63.0 } else { 72.0 }
+    let growth=cpu-if narrow { 65.0 } else { 74.0 }
+    let mem=growth-if narrow { 88.0 } else { 96.0 }
+    let pid=mem-if e.w >= 1080.0 { 150.0 } else { 92.0 }
+    [18.0,pid-57.0,pid,mem,growth,cpu,gpu,power,end-io,end]
 }
 
-priv fn columns(s:State,e:Event,t:Skin) needs { Host } {
-    let x=edges(e,s.frames[current(s)].energy)
-    Host.box(13.0,351.0,e.w-26.0,33.0,0.0,t.face,t.base)
-    for i in 0..7u64 {
+priv fn columns(s:State,e:Event,t:Skin,x:[f64;10]) needs { Host } {
+    let top=table_top(s)+TOOL_HEIGHT
+    let y=top+HEAD_HEIGHT/2.0
+    Host.box(13.0,top,e.w-26.0,HEAD_HEIGHT,0.0,t.face,t.base)
+    for i in 0..COLS.len() {
         if x[i+1] == x[i] { continue }
-        let k=COLS[i]
-        let title=if k == PID && grouped(s) { "PIDs" } else { HEAD[k].clone() }
+        let k=column(s,i)
+        let title=if k == PID && grouped(s) { "PIDs" }
+            else if k == WRITE_TOTAL && e.w < 1000.0 { "Written" }
+            else { HEAD[k].clone() }
         if s.sort == k { title.push(if s.desc { " ↓" } else { " ↑" }) }
-        text(x[i]+4.0,367.0,x[i+1]-x[i]-9.0,12.0,if i == 0 { 4 } else { 5 },
+        text(x[i]+4.0,y,x[i+1]-x[i]-8.0,11.5,if i == 0 { 4 } else { 5 },
             if s.sort == k { t.accent } else { t.dim },title)
     }
-    text(x[7],367.0,e.w-x[7]-22.0,11.5,6,t.dim,"${HEAD[s.trend]} history")
+    if e.w >= 920.0 { text(x[9],y,e.w-x[9]-28.0,11.5,6,t.dim,"${HEAD[s.trend]} history") }
 }
 
 priv fn cell(row:Row,k:u64) -> str {
     let p=row.point
     if k == PID { return "${row.number}" }
+    if k >= READ {
+        let v=sort_value(row,k)
+        return if v == 0.0 { "0" } else { transfer(v,k == READ || k == WRITE) }
+    }
     if k == MEMORY {
         let prefix=if row.estimated { "~" } else { "" }
         return "$prefix${memory(p.mb.to_f64())}"
@@ -103,48 +140,62 @@ priv fn cell(row:Row,k:u64) -> str {
     value_text(k,metric(p,k).to_f64())
 }
 
-priv fn visible(e:Event) -> u64 { ((e.h-433.0)/40.0).floor().to_u64() }
+priv fn visible(s:State,e:Event) -> u64 {
+    (std.num.max(0.0f64,e.h-48.0-rows_top(s))/ROW_HEIGHT).floor().to_u64()
+}
 
 priv fn limit_scroll(mut s:State,e:Event) {
-    s.scroll=std.num.clamp(s.scroll,0.0,std.num.max(0.0,s.rows.len().to_f64()-visible(e).to_f64()))
+    s.scroll=std.num.clamp(s.scroll,0.0,std.num.max(0.0,s.rows.len().to_f64()-visible(s,e).to_f64()))
 }
 
 priv fn table(s:State,e:Event,t:Skin) needs { Host } {
-    box(12.0,296.0,e.w-24.0,e.h-338.0,14.0,t.edge)
-    box(13.0,293.0,e.w-26.0,e.h-338.0,14.0,t.sheet)
+    let top=table_top(s)
+    let first=rows_top(s)
+    let count=visible(s,e)
+    box(12.0,top+2.0,e.w-24.0,e.h-top-45.0,12.0,t.edge)
+    box(13.0,top,e.w-26.0,e.h-top-45.0,12.0,t.sheet)
     toolbar(s,e,t)
-    columns(s,e,t)
-    let x=edges(e,s.frames[current(s)].energy)
+    let x=edges(s,e)
+    columns(s,e,t,x)
     let peak=1.0f32
-    for r in s.rows { peak=std.num.max(peak,r.point.mb) }
-    if s.rows.is_empty() { text(16.0,413.0,e.w-32.0,14.0,6,t.dim,"No matching processes at this time") }
-    for j in 0..visible(e) {
+    if e.w >= 1080.0 {
+        for r in s.rows { peak=std.num.max(peak,r.point.mb) }
+    }
+    let line=if s.trend == READ { if t.dark { LIT[DISK] } else { 0x0065adu32 } }
+        else if s.trend == WRITE { if t.dark { WRITE_COLOR } else { 0xb82859u32 } }
+        else { t.accent }
+    if s.rows.is_empty() { text(16.0,first+26.0,e.w-32.0,14.0,6,t.dim,"No matching processes at this time") }
+    for j in 0..count {
         let i=s.scroll.to_u64()+j
         if i >= s.rows.len() { break }
-        let y=404.0+j.to_f64()*40.0
+        let y=first+(j.to_f64()+0.5)*ROW_HEIGHT
         let r=s.rows[i]
         let id=r.point.id
-        badge(t,s,id,29.0,y-12.0)
-        text(63.0,y,x[1]-67.0,13.5,4,t.ink,s.sampler.names[id].name)
-        for c in 1..7u64 {
+        badge(t,s,id,24.0,y-12.0)
+        text(56.0,y,x[1]-58.0,13.0,20,t.ink,s.sampler.names[id].name)
+        for c in 1..COLS.len() {
             if x[c+1] == x[c] { continue }
-            let k=COLS[c]
-            let color=if k == GROWTH && r.delta >= 100.0 { if t.dark { LIT[3] } else { 0x9b5c00u32 } } else { t.ink }
-            text(x[c]+2.0,y,x[c+1]-x[c]-7.0,12.5,if k == MEMORY { 5 } else { 1 },color,cell(r,k))
+            let k=column(s,c)
+            let label=cell(r,k)
+            let color=if k == GROWTH && r.delta >= 100.0 { if t.dark { LIT[3] } else { 0x9b5c00u32 } }
+                else if k == PID || label == "—" || label == "0" { t.dim } else { t.ink }
+            text(x[c]+2.0,y,x[c+1]-x[c]-6.0,12.0,if k == s.sort { 5 } else { 1 },color,label)
         }
-        if e.w >= 940.0 {
-            box(x[2]+10.0,y-3.0,68.0,6.0,3.0,t.well)
-            box(x[2]+10.0,y-3.0,68.0*(r.point.mb/peak).to_f64(),6.0,3.0,t.accent)
+        if e.w >= 1080.0 {
+            box(x[2]+10.0,y-2.5,54.0,5.0,2.5,t.well)
+            box(x[2]+10.0,y-2.5,54.0*(r.point.mb/peak).to_f64(),5.0,2.5,t.accent)
         }
-        let data=series(s,id,s.trend)
-        plot(s,data,x[7]+20.0,y-11.0,e.w-x[7]-73.0,22.0,t.accent,true)
+        if e.w >= 920.0 {
+            let data=series(s,id,s.trend)
+            plot(s,data,x[9]+15.0,y-9.0,e.w-x[9]-63.0,18.0,line,true)
+        }
         if s.scope != id { text(e.w-42.0,y,16.0,18.0,6,t.dim,"›") }
-        box(26.0,y+19.0,e.w-52.0,0.7,0.0,t.well)
+        box(24.0,y+ROW_HEIGHT/2.0-0.5,e.w-48.0,0.5,0.0,t.well)
     }
-    if s.rows.len() > visible(e) {
-        let h=visible(e).to_f64()*40.0
-        let height=std.num.max(18.0,h*visible(e).to_f64()/s.rows.len().to_f64())
-        let y=384.0+(h-height)*s.scroll/(s.rows.len()-visible(e)).to_f64()
+    if s.rows.len() > count {
+        let h=count.to_f64()*ROW_HEIGHT
+        let height=std.num.max(18.0,h*count.to_f64()/s.rows.len().to_f64())
+        let y=first+(h-height)*s.scroll/(s.rows.len()-count).to_f64()
         box(e.w-21.0,y,4.0,height,2.0,t.edge)
     }
 }
@@ -176,7 +227,7 @@ priv fn draw(s:State,e:Event) needs { Host } {
     Host.begin()
     box(0.0,0.0,e.w,e.h,0.0,t.bg)
     header(s,e,t)
-    for k in 0..4u64 { card(s,e,t,k) }
+    for k in 0..=DISK { card(s,e,k) }
     table(s,e,t)
     footer(s,e,t)
     Host.end()
@@ -185,6 +236,9 @@ priv fn draw(s:State,e:Event) needs { Host } {
 priv fn pointer(mut s:State,e:Event,down:bool) {
     let x=e.x
     let y=e.y
+    let top=table_top(s)
+    let first=rows_top(s)
+    let count=visible(s,e)
     if down {
         s.drag=NONE
         s.editing=false
@@ -194,29 +248,42 @@ priv fn pointer(mut s:State,e:Event,down:bool) {
                 s.seconds=SPANS[((x-e.w+303.0)/45.0).to_u64()]
                 if s.selected != NONE { s.selected=std.num.max(start(s),s.selected) }
             }
-        } else if y >= 68.0 && y <= 220.0 && x >= 12.0 {
-            s.drag=std.num.min(3u64,((x-12.0)/(card_width(e)+10.0)).to_u64())
-        } else if y >= 293.0 && y < 351.0 {
+        } else if y >= 54.0 && y < 166.0 {
+            for k in 0..=DISK {
+                let left=card_left(e,k)
+                if x < left || x >= left+card_span(e,k) { continue }
+                if y < 114.0 { s.detail=if s.detail == k { NONE } else { k } }
+                else { s.drag=k }
+                break
+            }
+        } else if s.detail != NONE && y >= 202.0 && y <= 263.0 && x >= 20.0 && x <= e.w-340.0 {
+            s.drag=DETAIL_DRAG
+        } else if y >= top && y < top+TOOL_HEIGHT {
+            let disk=disk_control(s,e)
             if x >= e.w-236.0 {
                 s.editing=true
                 if x > e.w-62.0 { s.query=""; s.scroll=0.0 }
-            } else if s.scope != NONE && x < 100.0 { back(mut s) }
+            } else if x >= disk+34.0 && x < disk+160.0 { disk_columns(mut s,x >= disk+97.0) }
+            else if s.scope != NONE && x < 100.0 { back(mut s) }
             else if s.scope == NONE && x > e.w-397.0 && x < e.w-247.0 {
                 s.grouped=x < e.w-316.0
                 s.scroll=0.0
             }
-        } else if y >= 351.0 && y < 384.0 {
-            let edges=edges(e,s.frames[current(s)].energy)
-            for i in 0..7u64 { if x >= edges[i] && x < edges[i+1] { sort_by(mut s,COLS[i]) } }
-        } else if y >= 384.0 && y < 384.0+visible(e).to_f64()*40.0 {
-            let i=s.scroll.to_u64()+((y-384.0)/40.0).to_u64()
-            if x > e.w-26.0 { s.drag=5 }
+        } else if y >= top+TOOL_HEIGHT && y < first {
+            let edges=edges(s,e)
+            for i in 0..COLS.len() {
+                if x >= edges[i] && x < edges[i+1] { let k=column(s,i); sort_by(mut s,k) }
+            }
+        } else if y >= first && y < first+count.to_f64()*ROW_HEIGHT {
+            let i=s.scroll.to_u64()+((y-first)/ROW_HEIGHT).to_u64()
+            if x > e.w-26.0 { s.drag=SCROLL_DRAG }
             else if i < s.rows.len() { let id=s.rows[i].point.id; inspect(mut s,id) }
-        } else if y > e.h-42.0 && x >= 328.0 && x <= e.w-264.0 { s.drag=4 }
+        } else if y > e.h-42.0 && x >= 328.0 && x <= e.w-264.0 { s.drag=TIME_DRAG }
     }
-    if s.drag < 4 {
-        let w=card_width(e)
-        select_time(mut s,(x-38.0-s.drag.to_f64()*(w+10.0))/(w-52.0))
-    } else if s.drag == 4 { select_time(mut s,(x-340.0)/(e.w-616.0)) }
-    else if s.drag == 5 { s.scroll=(y-384.0)/(visible(e).to_f64()*40.0)*s.rows.len().to_f64() }
+    if s.drag <= DISK {
+        select_time(mut s,(x-card_left(e,s.drag)-13.0)/(card_span(e,s.drag)-26.0))
+    } else if s.drag == TIME_DRAG { select_time(mut s,(x-340.0)/(e.w-616.0)) }
+    else if s.drag == SCROLL_DRAG && count > 0 {
+        s.scroll=(y-first)/(count.to_f64()*ROW_HEIGHT)*s.rows.len().to_f64()
+    } else if s.drag == DETAIL_DRAG { select_time(mut s,(x-26.0)/(e.w-372.0)) }
 }

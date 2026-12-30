@@ -4,6 +4,7 @@ priv struct Series {
     values: Vec<f64> = []
     mean: f64 = -1.0
     peak: f64 = -1.0
+    minimum: f64 = -1.0
     low: f64 = 0.0
     high: f64 = 1.0
 }
@@ -43,12 +44,14 @@ priv fn series(s: State, id:u64, k:u64) -> Series {
         last = v
     }
     if n == 0 { return move out }
+    out.minimum=min
     out.mean = if span > 0 { area/span.to_f64() } else { sum/n.to_f64() }
     if k == MEMORY {
         let d = std.num.max(8.0,std.num.max(out.peak*0.012,out.peak-min))
         out.low = std.num.max(0.0,min-d*0.55)
         out.high = out.peak+d*0.32
-    } else if k == POWER { out.high = std.num.max(0.01,out.peak*1.08) }
+    } else if k == READ || k == WRITE { out.high=std.num.max(1.0,out.peak*1.08) }
+    else if k == POWER { out.high = std.num.max(0.01,out.peak*1.08) }
     else { out.high = std.num.max(25.0,(out.peak/10.0).ceil()*10.0) }
     move out
 }
@@ -59,16 +62,18 @@ priv fn fraction(s:State,first:u64,i:u64) -> f64 {
     if b == a { 1.0 } else { (s.frames[i].m.time-a).to_f64()/(b-a).to_f64() }
 }
 
-priv fn plot(s:State,data:Series,x:f64,y:f64,w:f64,h:f64,c:u32,small:bool) needs { Host } {
+priv fn plot(s:State,data:Series,x:f64,y:f64,w:f64,h:f64,c:u32,small:bool,overlay:bool=false) needs { Host } {
     let first = start(s)
     let end = s.frames[s.frames.len()-1].m.time
-    if !small {
-        for j in 0..=4u64 {
-            let yy = y+j.to_f64()*h/4.0
+    if !small && !overlay {
+        let rows=if h < 50.0 { 2u64 } else { 4u64 }
+        let cols=if h < 50.0 { 4u64 } else { 12u64 }
+        for j in 0..=rows {
+            let yy = y+j.to_f64()*h/rows.to_f64()
             Host.line(x,yy,x+w,yy,0.7,0x202135)
         }
-        for j in 0..=12u64 {
-            let xx = x+j.to_f64()*w/12.0
+        for j in 0..=cols {
+            let xx = x+j.to_f64()*w/cols.to_f64()
             Host.line(xx,y,xx,y+h,0.6,0x1b1c31)
         }
     }
@@ -80,12 +85,12 @@ priv fn plot(s:State,data:Series,x:f64,y:f64,w:f64,h:f64,c:u32,small:bool) needs
         let i = j+first
         let v = data.values[j]
         let xx = x+w*fraction(s,first,i)
-        if !small && i == s.selected { Host.line(xx,y,xx,y+h,1.0,MUTED) }
+        if !small && !overlay && i == s.selected { Host.line(xx,y,xx,y+h,1.0,MUTED) }
         if v < 0.0 { prev = false; continue }
         let yy = y+h-1.0-(h-2.0)*(v-data.low)/(data.high-data.low)
         let now = s.frames[i].m.time
         if prev && connected(time,now,end) {
-            Host.line(px,py,xx,yy,if small { 1.25 } else { 2.0 },c)
+            Host.line(px,py,xx,yy,if small { 1.25 } else if h < 50.0 { 1.6 } else { 2.0 },c)
         }
         if !small && i == current(s) {
             box(xx-3.0,yy-3.0,6.0,6.0,3.0,c)
@@ -98,67 +103,96 @@ priv fn plot(s:State,data:Series,x:f64,y:f64,w:f64,h:f64,c:u32,small:bool) needs
     }
 }
 
-priv fn card_width(e:Event) -> f64 { (e.w-54.0)/4.0 }
+// Four equal cards and an extra 84 points for the two disk rates.
+priv fn card_width(e:Event) -> f64 { ((e.w-140.0)/5.0).floor() }
+priv fn card_left(e:Event,k:u64) -> f64 { 12.0+k.to_f64()*(card_width(e)+8.0) }
+priv fn card_span(e:Event,k:u64) -> f64 {
+    if k == DISK { e.w-12.0-card_left(e,k) } else { card_width(e) }
+}
 
-priv fn card(s:State,e:Event,t:Skin,k:u64) needs { Host } {
-    let frame = s.frames[current(s)]
-    let m = frame.m
-    let w = card_width(e)
-    let x = 12.0+(w+10.0)*k.to_f64()
-    let compact = w < 225.0
-    let c = LIT[k]
-    let scope = if k == POWER && !frame.energy { NONE } else { s.scope }
-    let data = series(s,scope,k)
-    let value = data.values[current(s)-start(s)]
-    panel(t,x,58.0,w,221.0,18.0)
-    glass(x+10.0,68.0,w-20.0,152.0,12.0)
-    symbol(k,x+24.0,81.0)
-    text(x+48.0,89.0,68.0,11.0,8,WHITE,LABELS[k])
-    let hint = ""
-    let left = "AVERAGE"
-    let right = "PEAK"
-    let a = data.mean
-    let b = data.peak
-    if scope == NONE {
+priv fn breakdown(s:State,e:Event,k:u64,data:Series,writes:Series,scope:u64) needs { Host } {
+    let f=s.frames[current(s)]
+    let m=f.m
+    let hint=if scope == NONE { "System" } else { s.sampler.names[scope].name.clone() }
+    let labels:[str;4]=["Minimum",if s.selected == NONE { "Current" } else { "Selected" },"Average","Peak"]
+    let values:[f64;4]=[data.minimum,data.values[current(s)-start(s)],data.mean,data.peak]
+    if k == DISK {
+        let volume=s.totals[if scope == NONE { s.totals.len()-1 } else { scope }]
+        labels=["Total read","Total written","Peak read","Peak write"]
+        values=[volume.reads,volume.writes,data.peak,writes.peak]
+    } else if scope == NONE {
         if k == MEMORY {
-            hint = "${fixed(m.ram/1024.0,0)} GB"
-            if !compact { hint.push(" total") }
-            left = if m.mac == 1 { "WIRED" } else { "AVAILABLE" }
-            right = if m.mac == 0 { "CACHED" } else if compact { "COMP." } else { "COMPRESSED" }
-            a=m.a; b=m.b
+            hint="${fixed(m.ram/1024.0,0)} GB total"
+            labels[0]=if m.mac == 1 { "Wired" } else { "Available" }
+            labels[1]=if m.mac == 1 { "Compressed" } else { "Cached" }
+            values[0]=m.a; values[1]=m.b
         } else if k == CPU {
-            hint = "${m.cores} cores"
-            left="USER"; right="SYSTEM"; a=frame.user.to_f64(); b=frame.kernel.to_f64()
+            hint="${m.cores} cores"
+            labels[0]="User"; labels[1]="System"
+            values[0]=f.user.to_f64(); values[1]=f.kernel.to_f64()
         } else if k == GPU {
             if m.mac == 1 {
-                if m.gpu_cores > 0 { hint = "${m.gpu_cores} cores" }
-                left="RENDERER"; right="TILER"
+                if m.gpu_cores > 0 { hint="${m.gpu_cores} cores" }
+                labels[0]="Renderer"; labels[1]="Tiler"
             } else {
                 hint=if m.source%4 == 2 { "NVIDIA" } else if m.source%4 == 1 { "DRM" }
-                    else if value >= 0.0 { "DRM est." } else { "—" }
-                left=if compact { "USED" } else { "VRAM USED" }
-                right=if compact { "TOTAL" } else { "VRAM TOTAL" }
+                    else if data.peak >= 0.0 { "DRM est." } else { "—" }
+                labels[0]="VRAM used"; labels[1]="VRAM total"
             }
-            a=m.render; b=m.tile
-        } else { hint=if m.source >= 4 { "Battery" } else { "System" } }
-    } else if k == POWER { hint="CPU est." }
-    text(x+105.0,89.0,w-129.0,11.5,1,MUTED,hint)
-    let big = number(k,value)
-    let size = if compact { 29.0f64 } else { 35.0f64 }
-    text(x+23.0,120.0,w-46.0,size,8,WHITE,big)
-    if value >= 0.0 {
-        let dx = (big.len().to_f64()*0.63-0.22)*size+5.0
-        text(x+23.0+dx,126.0,w-40.0-dx,17.0,8,c,unit(k,value))
+            values[0]=m.render; values[1]=m.tile
+        } else if m.source >= 4 { hint="Battery" }
+    } else if k == POWER { hint="CPU estimate · $hint" }
+    glass(12.0,174.0,e.w-24.0,96.0,12.0)
+    text(26.0,192.0,e.w-500.0,12.0,4,WHITE,"${LABELS[k]}   ·   $hint")
+    if k == DISK {
+        text(e.w-474.0,192.0,60.0,12.0,6,LIT[DISK],"↓ Read")
+        text(e.w-410.0,192.0,70.0,12.0,6,WRITE_COLOR,"↑ Write")
     }
-    plot(s,data,x+26.0,150.0,w-52.0,56.0,c,false)
-    for j in 0..2u64 {
-        let mid=x+w*(0.25+j.to_f64()*0.5)
-        let v = if j == 0 { a } else { b }
-        let detail = if k == GPU && m.mac == 0 && scope == NONE { memory(v) } else { value_text(k,v) }
-        text(mid-w*0.25,235.0,w*0.5,9.8,10,t.dim,if j == 0 { left } else { right })
-        let width=if compact { 72.0f64 } else { 84.0f64 }
-        glass(mid-width/2.0,246.0,width,23.0,6.0)
-        text(mid-width/2.0,257.0,width,if compact { 11.0 } else { 12.5 },10,c,detail)
+    plot(s,data,26.0,207.0,e.w-372.0,50.0,LIT[k],false)
+    if k == DISK { plot(s,writes,26.0,207.0,e.w-372.0,50.0,WRITE_COLOR,false,true) }
+    box(e.w-326.0,186.0,1.0,72.0,0.0,0x303048)
+    for j in 0..4u64 {
+        let x=e.w-304.0+(j%2).to_f64()*146.0
+        let y=191.0+(j/2).to_f64()*42.0
+        let v=if k == DISK { transfer(values[j],j >= 2) }
+            else if k == GPU && m.mac == 0 && scope == NONE && j < 2 { memory(values[j]) }
+            else { value_text(k,values[j]) }
+        text(x,y,140.0,11.5,4,MUTED,labels[j])
+        text(x,y+18.0,140.0,15.0,8,if k == DISK && j%2 == 1 { WRITE_COLOR } else { LIT[k] },v)
     }
-    box(x+w/2.0,235.0,1.0,28.0,0.0,t.edge)
+}
+
+priv fn card(s:State,e:Event,k:u64) needs { Host } {
+    let x=card_left(e,k)
+    let w=card_span(e,k)
+    let scope=if k == POWER && !s.frames[current(s)].energy { NONE } else { s.scope }
+    let data=series(s,scope,if k == DISK { READ } else { k })
+    let writes=Series {}
+    let i=current(s)-start(s)
+    let active=s.detail == k
+    if active { box(x-1.5,52.5,w+3.0,115.0,13.5,LIT[k]) }
+    glass(x,54.0,w,112.0,12.0)
+    symbol(k,x+13.0,64.0)
+    let label=if k == POWER && scope != NONE { "CPU EST." }
+        else if k == POWER && s.scope != NONE { "SYSTEM W" } else { LABELS[k].clone() }
+    text(x+36.0,72.0,w-60.0,11.0,8,LIT[k],label)
+    let tip=if active { -2.0f64 } else { 2.0f64 }
+    let right=x+w-17.0
+    Host.line(right-4.0,72.0-tip,right,72.0+tip,1.5,MUTED)
+    Host.line(right,72.0+tip,right+4.0,72.0-tip,1.5,MUTED)
+    if k == DISK {
+        writes=series(s,scope,WRITE)
+        data.high=std.num.max(data.high,writes.high)
+        writes.high=data.high
+        let size=std.num.min(17.0,(w-30.0)/15.5)
+        text(x+12.0,98.0,w/2.0-12.0,size,8,LIT[k],"↓ ${transfer(data.values[i],true)}")
+        text(x+w/2.0,98.0,w/2.0-12.0,size,9,WRITE_COLOR,"↑ ${transfer(writes.values[i],true)}")
+    } else {
+        let value=value_text(k,data.values[i])
+        let size=if w < 155.0 || value.len() > 9 { 19.0f64 } else { 23.0f64 }
+        text(x+12.0,97.0,w-24.0,size,8,WHITE,value)
+    }
+    plot(s,data,x+13.0,119.0,w-26.0,35.0,LIT[k],false)
+    if k == DISK { plot(s,writes,x+13.0,119.0,w-26.0,35.0,WRITE_COLOR,false,true) }
+    if active { breakdown(s,e,k,data,writes,scope) }
 }

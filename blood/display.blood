@@ -11,6 +11,16 @@ priv fn memory(mb: f64) -> str {
     else if mb < 1.0 { "${fixed(mb*1024.0,0)} KB" } else { "${fixed(mb,1)} MB" }
 }
 
+priv fn transfer(bytes:f64,per_second:bool) -> str {
+    if bytes < 0.0 { return "—" }
+    let units:[str;5]=["B","KB","MB","GB","TB"]
+    let n=bytes
+    let i=0u64
+    while n >= 1024.0 && i < 4 { n/=1024.0; i+=1 }
+    let suffix=if per_second { "/s" } else { "" }
+    "${fixed(n,if i == 0 { 0 } else { 1 })} ${units[i]}$suffix"
+}
+
 priv fn unit(k: u64, value: f64) -> str {
     if k == MEMORY { return if value >= 1024.0 { "GB" } else { "MB" } }
     if k == POWER { return if value < 1.0 { "mW" } else { "W" } }
@@ -77,8 +87,9 @@ priv fn skin(dark: bool) -> Skin {
     }
 }
 
-priv const LIT: [u32; 4] = [0xb99aff,0xffac74,0x50dfce,0xffda67]
-priv const LABELS: [str; 4] = ["MEMORY","CPU","GPU","POWER"]
+priv const LIT: [u32; 5] = [0xb99aff,0xffac74,0x50dfce,0xffda67,0x72c6ff]
+priv const LABELS: [str; 5] = ["MEMORY","CPU","GPU","POWER","DISK I/O"]
+priv const WRITE_COLOR: u32 = 0xff91af
 priv const WHITE: u32 = 0xf4f4ff
 priv const MUTED: u32 = 0xbfc0d7
 priv const GLASS: u32 = 0x0c0d20
@@ -98,7 +109,7 @@ priv fn glass(x:f64,y:f64,w:f64,h:f64,r:f64) needs { Host } {
     Host.box(x+1.0,y+2.0,w-2.0,h-3.0,r-1.0,0x16172c,GLASS)
 }
 
-// Flags: right = 1, center = 2, semibold = 4, bold = 8.
+// Flags: right = 1, center = 2, semibold = 4, bold = 8, truncate middle = 16.
 priv fn text(x:f64,y:f64,w:f64,size:f64,flags:u64,c:u32,s:str) needs { Host } {
     if w > 0.0 { Host.text(x,y,w,size,flags,c,s) }
 }
@@ -127,7 +138,12 @@ priv fn logo(x:f64,y:f64) needs { Host } {
 
 priv fn symbol(k:u64,x:f64,y:f64) needs { Host } {
     let c = LIT[k]
-    if k == POWER {
+    if k == DISK {
+        box(x,y+2.0,17.0,13.0,3.0,c)
+        box(x+1.5,y+3.5,14.0,10.0,1.5,GLASS)
+        box(x+3.5,y+9.5,6.0,1.5,0.5,c)
+        box(x+11.0,y+9.0,2.0,2.0,1.0,c)
+    } else if k == POWER {
         let xs: [f64;7] = [10.0,1.0,8.0,6.0,15.0,8.0,10.0]
         let ys: [f64;7] = [0.0,10.0,10.0,17.0,6.0,6.0,0.0]
         for i in 0..6u64 { Host.line(x+xs[i],y+ys[i],x+xs[i+1],y+ys[i+1],1.4,c) }

@@ -123,7 +123,8 @@ uint64_t wm_next(Event *out,size_t len) {
 
 // The menu bar readout is macOS-only.
 void wm_status(const uint8_t *cpu,size_t c,const uint8_t *gpu,size_t g,
-               const uint8_t *ram,size_t r,const uint8_t *power,size_t p) {}
+               const uint8_t *ram,size_t r,const uint8_t *power,size_t p,
+               const uint8_t *reads,size_t a,const uint8_t *writes,size_t b) {}
 
 static void color(uint32_t c) {
     cairo_set_source_rgb(canvas,(c>>16&255)/255.,(c>>8&255)/255.,(c&255)/255.);
@@ -142,7 +143,6 @@ void wm_begin(void) {
     canvas=cairo_create(surface);
     cairo_set_line_cap(canvas,CAIRO_LINE_CAP_ROUND);
     layout=pango_cairo_create_layout(canvas);
-    pango_layout_set_ellipsize(layout,PANGO_ELLIPSIZE_END);
     pango_layout_set_single_paragraph_mode(layout,TRUE);
 }
 void wm_end(void) { if (!previewing) gtk_widget_queue_draw(view); }
@@ -181,6 +181,7 @@ void wm_text(double x,double y,double w,double size,uint64_t flags,uint32_t rgb,
     pango_layout_set_font_description(layout,font);
     pango_font_description_free(font);
     pango_layout_set_width(layout,w*PANGO_SCALE);
+    pango_layout_set_ellipsize(layout,flags&16?PANGO_ELLIPSIZE_MIDDLE:PANGO_ELLIPSIZE_END);
     pango_layout_set_alignment(layout,flags&1?PANGO_ALIGN_RIGHT:flags&2?PANGO_ALIGN_CENTER:PANGO_ALIGN_LEFT);
     pango_layout_set_text(layout,(const char *)s,n);
     int height;

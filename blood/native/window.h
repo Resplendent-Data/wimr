@@ -6,6 +6,7 @@
 
 static NSWindow *window;
 static NSStatusItem *statusItem;
+static BOOL showDisk;
 static CGContextRef canvas;
 static IOSurface *drawing;
 static id frame; // Completed IOSurface, or a CGImage for PNG export / fallback.
@@ -43,13 +44,18 @@ static char search[1024];
     [NSApp activate];
     [window makeKeyAndOrderFront:nil];
 }
+- (void)toggleDisk:(NSMenuItem *)sender {
+    showDisk=!showDisk;
+    sender.state=showDisk?NSControlStateValueOn:NSControlStateValueOff;
+    [NSUserDefaults.standardUserDefaults setBool:showDisk forKey:@"ShowDiskIO"];
+}
 - (void)pointer:(NSEvent *)e kind:(uint64_t)kind {
     NSPoint p=[self convertPoint:e.locationInWindow fromView:nil];
     input.x=p.x; input.y=p.y; pending=kind;
 }
 - (void)mouseDown:(NSEvent *)e {
     [self pointer:e kind:3];
-    if (input.y<58 && input.x>145 && input.x<self.bounds.size.width-308) {
+    if (input.y<54 && input.x>145 && input.x<self.bounds.size.width-308) {
         pending=0;
         if (e.clickCount==2) [window zoom:nil]; else [window performWindowDragWithEvent:e];
     }
@@ -127,6 +133,11 @@ uint64_t wm_open(uint64_t preview) {
             NSMenu *menu=[NSMenu new];
             NSMenuItem *app=[menu addItemWithTitle:@"WIMR" action:nil keyEquivalent:@""];
             app.submenu=[NSMenu new];
+            showDisk=[NSUserDefaults.standardUserDefaults boolForKey:@"ShowDiskIO"];
+            NSMenuItem *disk=[app.submenu addItemWithTitle:@"Show Disk I/O in Menu Bar" action:@selector(toggleDisk:) keyEquivalent:@""];
+            disk.target=view;
+            disk.state=showDisk?NSControlStateValueOn:NSControlStateValueOff;
+            [app.submenu addItem:NSMenuItem.separatorItem];
             [app.submenu addItemWithTitle:@"Hide WIMR" action:@selector(hide:) keyEquivalent:@"h"];
             [app.submenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
             [app.submenu addItemWithTitle:@"Quit WIMR" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -184,14 +195,14 @@ static NSString *decode(const uint8_t *s,size_t len) {
 
 // Fixed columns keep the other menu bar items still as the readouts change.
 static NSImage *statusImage(NSArray<NSString *> *values) {
-    NSImage *image=[NSImage imageWithSize:NSMakeSize(154,20) flipped:NO drawingHandler:^BOOL(NSRect bounds) {
-        NSArray *labels=@[@"CPU",@"GPU",@"RAM",@"PWR"];
+    NSImage *image=[NSImage imageWithSize:NSMakeSize(values.count==6?250:154,20) flipped:NO drawingHandler:^BOOL(NSRect bounds) {
+        NSArray *labels=@[@"CPU",@"GPU",@"RAM",@"PWR",@"RD",@"WR"];
         NSDictionary *label=@{NSFontAttributeName:[NSFont systemFontOfSize:9 weight:NSFontWeightSemibold],
                               NSForegroundColorAttributeName:[NSColor.blackColor colorWithAlphaComponent:0.8]};
         NSDictionary *value=@{NSFontAttributeName:[NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium]};
-        for (int i=0;i<4;i++) {
-            CGFloat y=i%2?0:10, right=i<2?66:bounds.size.width;
-            [labels[i] drawAtPoint:NSMakePoint(i<2?0:76,y) withAttributes:label];
+        for (NSUInteger i=0;i<values.count;i++) {
+            CGFloat y=i%2?0:10, right=i<2?66:i<4?154:bounds.size.width;
+            [labels[i] drawAtPoint:NSMakePoint(i<2?0:i<4?76:164,y) withAttributes:label];
             CGFloat width=[values[i] sizeWithAttributes:value].width;
             [values[i] drawAtPoint:NSMakePoint(right-width,y-1) withAttributes:value];
         }
@@ -202,13 +213,18 @@ static NSImage *statusImage(NSArray<NSString *> *values) {
 }
 
 void wm_status(const uint8_t *cpu,size_t c,const uint8_t *gpu,size_t g,
-               const uint8_t *ram,size_t r,const uint8_t *power,size_t p) {
+               const uint8_t *ram,size_t r,const uint8_t *power,size_t p,
+               const uint8_t *reads,size_t a,const uint8_t *writes,size_t b) {
     if (!statusItem) return;
     @autoreleasepool {
         NSStatusBarButton *button=statusItem.button;
         NSArray *values=@[decode(cpu,c),decode(gpu,g),decode(ram,r),decode(power,p)];
         NSString *summary=[NSString stringWithFormat:@"WIMR · CPU %@ · GPU %@ · RAM %@ · Power %@",
                            values[0],values[1],values[2],values[3]];
+        if (showDisk) {
+            values=[values arrayByAddingObjectsFromArray:@[decode(reads,a),decode(writes,b)]];
+            summary=[summary stringByAppendingFormat:@" · Read %@ · Write %@",values[4],values[5]];
+        }
         if ([summary isEqual:button.toolTip]) return;
         button.toolTip=summary;
         button.accessibilityValue=summary;
@@ -325,7 +341,7 @@ void wm_box(double x,double y,double w,double h,double r,uint32_t a,uint32_t b) 
 void wm_text(double x,double y,double w,double size,uint64_t flags,uint32_t rgb,const uint8_t *s,size_t n) {
     if (!canvas) return;
     @autoreleasepool {
-        NSNumber *key=@(size*10+(flags>>2)*1000);
+        NSNumber *key=@(size*10+((flags&12)>>2)*1000);
         NSFont *font=[fonts objectForKey:key];
         if (!font) {
             CGFloat weight=flags&8?NSFontWeightBold:flags&4?NSFontWeightSemibold:NSFontWeightMedium;
@@ -333,7 +349,7 @@ void wm_text(double x,double y,double w,double size,uint64_t flags,uint32_t rgb,
             [fonts setObject:font forKey:key];
         }
         NSMutableParagraphStyle *p=[NSMutableParagraphStyle new];
-        p.lineBreakMode=NSLineBreakByTruncatingTail;
+        p.lineBreakMode=flags&16?NSLineBreakByTruncatingMiddle:NSLineBreakByTruncatingTail;
         p.alignment=flags&1?NSTextAlignmentRight:flags&2?NSTextAlignmentCenter:NSTextAlignmentLeft;
         [decode(s,n) drawInRect:NSMakeRect(x,y-size*.63,w,size*1.5+3)
             withAttributes:@{NSFontAttributeName:font,NSForegroundColorAttributeName:color(rgb),NSParagraphStyleAttributeName:p}];

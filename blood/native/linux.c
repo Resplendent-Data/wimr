@@ -60,7 +60,37 @@ static uint64_t field(const char *s,const char *key) {
     const char *p=strstr(s,key);
     return p?strtoull(p+strlen(key),NULL,10):0;
 }
+// /sys/block lists whole devices. Exclude loop, device mapper and other
+// virtual layers to avoid counting a transfer again above its backing disk.
+static void disk_stats(const char *root, Machine *m) {
+    DIR *dir=opendir(root);
+    if (!dir) return;
+    struct dirent *entry;
+    while ((entry=readdir(dir))) {
+        char path[PATH_MAX],buf[512];
+        if (entry->d_name[0]=='.') continue;
+        if (snprintf(path,sizeof path,"%s/%s/device",root,entry->d_name)>=(int)sizeof path || access(path,F_OK)) continue;
+        *strrchr(path,'/')=0;
+        uint64_t reads,writes;
+        if (read_attr(path,"stat",buf,sizeof buf) &&
+            sscanf(buf,"%*s %*s %" SCNu64 " %*s %*s %*s %" SCNu64,&reads,&writes)==2) {
+            m->disk+=entry->d_ino;
+            m->read_bytes+=reads*512;
+            m->write_bytes+=writes*512;
+        }
+    }
+    closedir(dir);
+}
+
+static void process_io(const char *buf,Proc *p) {
+    const char *r=strstr(buf,"read_bytes:"), *w=strstr(buf,"write_bytes:");
+    if (!r || !w || (w!=buf && w[-1]!='\n')) return;
+    if (sscanf(r,"read_bytes: %" SCNu64,&p->read_bytes)==1 &&
+        sscanf(w,"write_bytes: %" SCNu64,&p->write_bytes)==1) p->disk=1;
+}
+
 static void system_stats(Machine *m) {
+    disk_stats("/sys/block",m);
     char buf[8192];
     uint64_t v[8]={0};
     if (read_attr("/proc","stat",buf,sizeof buf)) {
@@ -302,6 +332,8 @@ uint64_t wm_read(Machine *m,size_t len,Proc *out,size_t cap) {
         Proc p={.pid=strtoull(entry->d_name,NULL,10),.stamp=m->time};
         snprintf(path,sizeof path,"%" PRIu64 "/stat",p.pid);
         if (!read_attr("/proc",path,buf,sizeof buf) || !process(buf,hz,page,&p)) { m->missing++; continue; }
+        snprintf(path,sizeof path,"%" PRIu64 "/io",p.pid);
+        if (read_attr("/proc",path,buf,sizeof buf)) process_io(buf,&p);
         if (handles) drm_process(next,&p);
         if (n<cap) out[n]=p;
         n++;

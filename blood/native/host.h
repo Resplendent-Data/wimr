@@ -13,9 +13,11 @@ typedef struct {
     double ram, used, a, b, swap, pressure, gpu, render, tile, watts;
     double percent, remaining, capacity, flow;
     uint64_t battery, minutes, source;
+    uint64_t disk, read_bytes, write_bytes;
 } Machine;
 typedef struct {
     uint64_t pid, start, cpu, energy, bytes, stamp, estimated;
+    uint64_t disk, read_bytes, write_bytes;
 } Proc;
 typedef struct { uint64_t client, pid, busy, engine, capacity; } Client;
 typedef struct {
@@ -46,7 +48,8 @@ uint64_t wm_string(uint64_t kind, uint64_t pid, uint8_t *, size_t);
 uint64_t wm_open(uint64_t preview);
 uint64_t wm_save(const uint8_t *,size_t);
 uint64_t wm_next(Event *, size_t);
-void wm_status(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t);
+void wm_status(const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,const uint8_t *,size_t,
+               const uint8_t *,size_t,const uint8_t *,size_t);
 void wm_begin(void);
 void wm_end(void);
 void wm_box(double,double,double,double,double,uint32_t,uint32_t);

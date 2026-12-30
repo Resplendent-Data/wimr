@@ -106,8 +106,8 @@ test "pause holds the visible range and resumes in time order" {
 test "click group, sort by growth, drill down and return" {
     let s=fixture()
     let e:Event=std.Default.default()
-    e.w=1080.0; e.h=760.0; e.x=85.0; e.y=402.0
-    assert s.rows.len() == 10
+    e.w=1080.0; e.h=760.0; e.x=85.0; e.y=rows_top(s)+16.0
+    assert s.rows.len() == 14
     pointer(mut s,e,true)
     rebuild(mut s)
     assert s.rows.len() == 9 && s.scope == 0
@@ -151,4 +151,131 @@ test "catalog reuses expired slots without losing paused data" {
     prune(mut s)
     assert s.sampler.free.is_empty()
     assert (lookup(s.pending[0],s.sampler.names,id) ?? Point {}).mb == 20.0
+}
+
+test "disk rates distinguish idle, unavailable, changed devices and counter resets" {
+    let p:Proc=std.Default.default()
+    p.disk=1; p.stamp=1000000000
+    let q=p
+    q.stamp=3000000000; q.read_bytes=8192; q.write_bytes=2097152
+    let transfers:Vec<Transfer>=[]
+    let point=Point { id:15 }
+    disk_sample(mut point,mut transfers,p,q)
+    assert point.reads == 4096.0 && point.writes == 1048576.0
+    assert transfers.len() == 1 && transfers[0].reads == 8192 && transfers[0].writes == 2097152
+    assert transfer(point.reads.to_f64(),true) == "4.0 KB/s"
+    assert transfer(point.writes.to_f64(),false) == "1.0 MB"
+    q.read_bytes=0; q.write_bytes=0
+    disk_sample(mut point,mut transfers,p,q)
+    assert point.reads == 0.0 && point.writes == 0.0 && transfers.len() == 1
+    point=Point {}
+    p.read_bytes=100
+    disk_sample(mut point,mut transfers,p,q)
+    p.read_bytes=0; p.disk=2
+    disk_sample(mut point,mut transfers,p,q)
+    p.disk=0; q.disk=0
+    disk_sample(mut point,mut transfers,p,q)
+    assert point.reads < 0.0 && point.writes < 0.0 && transfers.len() == 1
+}
+
+test "disk totals retain brief transfers, exited helpers and only the visible intervals" {
+    let s=State { sampler:sampler(),chip:"",seconds:3600 }
+    let p:Proc=std.Default.default()
+    let main=identify(mut s.sampler,p,"Editor","/Editor.app/Contents/Editor")
+    let helper=identify(mut s.sampler,p,"Helper","/Editor.app/Contents/Helper")
+    let group=s.sampler.names[main].group
+    for i in 0..=4000u64 {
+        let f=sample_at(i,0.0)
+        f.points.push(Point { id:main,reads:0.0,writes:1.0 })
+        f.transfers.push(Transfer { id:NONE,reads:2,writes:3 })
+        f.transfers.push(Transfer { id:main,reads:0,writes:1 })
+        if i == 407 {
+            f.points.push(Point { id:helper,reads:25.0,writes:500.0 })
+            f.transfers.push(Transfer { id:helper,reads:25,writes:500 })
+        }
+        record(mut s.frames,move f)
+    }
+    prune(mut s)
+    assert s.sampler.free.is_empty()
+    disk_columns(mut s,true)
+    rebuild(mut s)
+    assert s.rows.len() == 1 && s.rows[0].volume.writes == 4100.0
+    assert s.totals[group].reads == 25.0 && s.totals[main].writes == 3600.0
+    assert s.totals[s.sampler.names.len()].reads == 7200.0
+    s.seconds=60
+    rebuild(mut s)
+    assert s.totals[group].reads == 0.0 && s.totals[group].writes == 60.0
+    assert s.totals[helper].reads < 0.0
+}
+
+test "disk details keep the other columns, sorting and selected time at minimum width" {
+    let s=fixture()
+    sort_by(mut s,CPU)
+    let e:Event=std.Default.default()
+    e.w=800.0; e.h=530.0; e.x=690.0; e.y=85.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.detail == DISK && s.sort == CPU && visible(s,e) == 4
+    assert s.totals[s.totals.len()-1].writes > 0.0
+    e.x=350.0; e.y=table_top(s)+20.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.show_totals && !s.rows[0].new_pid
+    let x=edges(s,e)
+    e.x=x[8]+10.0; e.y=rows_top(s)-12.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.sort == WRITE_TOTAL && s.trend == WRITE
+    let total=s.rows[0].volume.writes
+    assert total > 0.0
+    e.x=240.0; e.y=235.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.selected == 30 && s.rows[0].volume.writes == total
+    e.x=x[7]+10.0; e.y=rows_top(s)-12.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.sort == READ_TOTAL && s.trend == READ && s.rows[0].number == 9
+    let group=s.rows[0].point.id
+    let read=s.rows[0].volume.reads
+    e.x=65.0; e.y=rows_top(s)+16.0
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.scope == group && s.rows.len() == 9
+    let sum=0.0f64
+    for row in s.rows { sum+=row.volume.reads }
+    assert sum == read
+    pointer(mut s,e,true)
+    rebuild(mut s)
+    assert s.rows.len() == 1 && s.parent == group && series(s,s.scope,READ).peak > 0.0
+    e.x=175.0; e.y=80.0
+    pointer(mut s,e,true)
+    assert s.detail == CPU && s.sort == READ_TOTAL && s.selected == 30
+    pointer(mut s,e,true)
+    assert s.detail == NONE && visible(s,e) == 7
+    disk_columns(mut s,false)
+    assert s.sort == READ && s.trend == READ
+}
+
+test "all mini charts scrub the same timeline without changing the expanded metric" {
+    let s=fixture()
+    let e:Event=std.Default.default()
+    e.w=1080.0; e.h=760.0
+    assert visible(s,e) == 14
+    for k in 0..=DISK {
+        e.x=card_left(e,k)+card_span(e,k)/2.0
+        e.y=72.0
+        pointer(mut s,e,true)
+        assert s.detail == k && visible(s,e) == 11
+        e.y=134.0
+        pointer(mut s,e,true)
+        assert s.selected == 30 && s.detail == k
+        e.x=e.w
+        pointer(mut s,e,false)
+        assert s.selected == 60
+    }
+    key(mut s,2,"")
+    assert s.selected == NONE && s.detail == DISK
+    key(mut s,2,"")
+    assert s.detail == NONE
 }

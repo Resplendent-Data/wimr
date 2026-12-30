@@ -9,11 +9,13 @@ priv struct Machine {
     gpu: f64, render: f64, tile: f64, watts: f64
     percent: f64, remaining: f64, capacity: f64, flow: f64
     battery: u64, minutes: u64, source: u64
+    disk: u64, read_bytes: u64, write_bytes: u64
 }
 
 @repr(C) @derive(Copy, std.Default)
 priv struct Proc {
     pid: u64, start: u64, cpu: u64, energy: u64, bytes: u64, stamp: u64, estimated: u64
+    disk: u64, read_bytes: u64, write_bytes: u64
 }
 
 @repr(C) @derive(Copy, std.Default)
@@ -34,7 +36,7 @@ priv extern service Host {
     fn open(preview: u64) -> u64 = "wm_open"
     fn save(path: [u8]) -> u64 = "wm_save"
     fn next(mut event: [Event]) -> u64 = "wm_next"
-    fn status(cpu: [u8], gpu: [u8], ram: [u8], power: [u8]) = "wm_status"
+    fn status(cpu: [u8], gpu: [u8], ram: [u8], power: [u8], reads: [u8], writes: [u8]) = "wm_status"
     fn begin() = "wm_begin"
     fn end() = "wm_end"
     fn box(x: f64, y: f64, w: f64, h: f64, r: f64, top: u32, bottom: u32) = "wm_box"

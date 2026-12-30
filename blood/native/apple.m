@@ -3,6 +3,7 @@
 #import <IOKit/IOKitLib.h>
 #import <libproc.h>
 #import <sys/sysctl.h>
+#import "host.h"
 
 // AppleSMC user-client layout. Only query the type and read the PSTR
 // (system total) sensor. No writes, privileged helper or polling process.
@@ -100,12 +101,15 @@ static NSDictionary *properties(io_registry_entry_t entry) {
 
 // v6 extends the same prefix as v0. Keep a single libproc call per PID,
 // including when access is denied. Older kernels may reject the flavor.
-bool wimr_usage(int pid, struct rusage_info_v0 *info, uint64_t *energy) {
+bool wimr_usage(int pid, struct rusage_info_v0 *info, Proc *p) {
 #ifdef RUSAGE_INFO_V6
     struct rusage_info_v6 usage = {0};
     if (proc_pid_rusage(pid, RUSAGE_INFO_V6, (rusage_info_t *)&usage) == 0) {
         memcpy(info, &usage, sizeof(*info));
-        *energy = usage.ri_energy_nj;
+        p->energy = usage.ri_energy_nj;
+        p->disk = 1;
+        p->read_bytes = usage.ri_diskio_bytesread;
+        p->write_bytes = usage.ri_diskio_byteswritten;
         return true;
     }
     if (errno != EINVAL) return false;
